@@ -109,6 +109,7 @@ internal class Plaid(private val state: JsonObject, private val active: () -> Bo
         try { call("item/remove") { addProperty("access_token",token(book)) } }
         catch (e: PlaidFailure) { if (e.reason != "INVALID_ACCESS_TOKEN") throw e }
         state.remove(book)
+        Dashboard.clear(state,book)
     }
 
     fun accounts(book: String) = call("accounts/get") {

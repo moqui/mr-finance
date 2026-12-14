@@ -138,7 +138,7 @@ class FinanceActivity : ComponentActivity() {
                 setColor(if (primary) teal else Color.rgb(229,241,238))
             }
             setTextColor(if (primary) Color.WHITE else teal)
-            setOnClickListener { run() }
+            setOnClickListener { org.moqui.mobile.IssueReport.trace(if (primary) "A11" else "A12"); run() }
         }
         pane.addView(button, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(12) })
     }
@@ -153,6 +153,12 @@ class FinanceActivity : ComponentActivity() {
         logo.setCompoundDrawables(icon,null,null,null)
         logo.gravity = Gravity.CENTER_VERTICAL
         logo.typeface = Typeface.SERIF
+        pane.removeView(logo)
+        pane.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(logo,LinearLayout.LayoutParams(0,-2,1f))
+            addView(org.moqui.mobile.IssueReport.menu(this@FinanceActivity).apply { setTextColor(ink) },dp(48),dp(48))
+        })
         text(title,29,ink,true)
     }
     private fun home(error: String = "") {
@@ -173,7 +179,7 @@ class FinanceActivity : ComponentActivity() {
         if (error.isNotEmpty()) text(error,16,Color.rgb(155,59,35))
         text(book + "  ·  Mercury",17,teal,true)
         if (vault.exists()) {
-            action("Open accounts") { authenticate() }
+            action("Unlock") { authenticate() }
             action("Plaid settings",false) { settings() }
         } else {
             text("Use your own Plaid Trial to see balances and 30 days of transactions on this phone.")
@@ -416,7 +422,7 @@ class FinanceActivity : ComponentActivity() {
         resultToken = ""
         bank = ""
         back.isEnabled = false
-        header("Checking Plaid…")
+        header(if (work == Task.VIEW) "Opening accounts…" else "Checking Plaid…")
         pane.addView(ProgressBar(this))
         fun show(block: () -> Unit) = runOnUiThread {
             if (generation == id && !isDestroyed && !isFinishing) {
@@ -425,6 +431,7 @@ class FinanceActivity : ComponentActivity() {
             }
         }
         Thread {
+            var saved: Dashboard? = null
             try {
                 val deadline = android.os.SystemClock.elapsedRealtime() + 90_000
                 val api = Plaid(session.state, active = {
@@ -469,31 +476,53 @@ class FinanceActivity : ComponentActivity() {
                         return@Thread
                     }
                 }
+                if (work == Task.VIEW) {
+                    saved = Dashboard.read(session.state,view)
+                    saved?.let { copy ->
+                        show { dashboard(copy.accounts,copy.rows,emptyList(),copy.label() + " · Refreshing…") }
+                    }
+                }
                 val accounts = api.accounts(view)
                 val warnings = mutableListOf<String>()
                 val rows = try { api.history(view, accounts) { generation == id } }
                     catch (e: Exception) { warnings.add(explain(e)); emptyList() }
+                if (generation != id) return@Thread
+                if (warnings.isEmpty()) {
+                    try {
+                        Dashboard(System.currentTimeMillis(),accounts,rows).save(session.state,view)
+                        session.persist()
+                    } catch (_: Exception) { warnings.add("Could not save this update for offline use.") }
+                } else if (saved != null) {
+                    val previous = saved
+                    show { dashboard(previous.accounts,previous.rows,warnings,previous.label()) }
+                    return@Thread
+                }
                 show { dashboard(accounts,rows,warnings) }
             } catch (e: Exception) {
                 val message = explain(e)
-                show { home(message) }
+                val previous = saved
+                show {
+                    if (previous == null) home(message)
+                    else dashboard(previous.accounts,previous.rows,listOf(message),previous.label() + " · Refresh unavailable")
+                }
             } finally {
                 session.close()
                 busy.set(false)
             }
         }.start()
     }
-    private fun dashboard(accounts: List<Account>, rows: List<Entry>, missing: List<String>) {
+    private fun dashboard(accounts: List<Account>, rows: List<Entry>, missing: List<String>, status: String = "") {
         armLock()
         header(book + " accounts")
+        if (status.isNotEmpty()) text(status,15,teal,true)
         for (a in accounts) {
             text(a.title,15,teal,true)
             text(a.balance,23,ink,true)
         }
-        action("Refresh") { authenticate() }
+        if (!status.endsWith("Refreshing…")) action("Refresh") { authenticate() }
         action("Add or manage accounts",false) { authenticate(Task.LINK) }
         action("Lock",false) { home() }
-        text("Transactions · Last 30 days",20,ink,true)
+        text(if (status.isEmpty()) "Transactions · Last 30 days" else "Saved transactions",20,ink,true)
         for (warning in missing) text(warning)
         if (rows.isEmpty() && missing.isEmpty()) text("No transactions in this period.")
         fun page(start: Int) {
