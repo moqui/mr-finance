@@ -40,7 +40,9 @@ class FinanceActivity : ComponentActivity() {
     }
     private var secretInput: EditText? = null
     private var book = "Personal"
-    private val vault get() = Vault(this)
+    private val vault by lazy { Vault(this) }
+    private var page = 0
+    private val checks = java.util.concurrent.Executors.newSingleThreadExecutor()
     @Volatile private var generation = 0
     private var setup = false
     private var token: ByteArray? = null
@@ -114,6 +116,7 @@ class FinanceActivity : ComponentActivity() {
         prompt?.cancel()
         scroll.removeCallbacks(idleLock)
         probe?.let { runCatching { it.store.remove() } }
+        checks.shutdownNow()
         super.onDestroy()
     }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
@@ -143,14 +146,22 @@ class FinanceActivity : ComponentActivity() {
         pane.addView(button, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(12) })
     }
     private fun header(title: String) {
+        page++
         secretInput?.text?.clear()
         secretInput = null
         pane.removeAllViews()
         scroll.scrollTo(0,0)
         val logo = text("  Mr. Finance",23,ink,true)
-        val icon = applicationInfo.loadIcon(packageManager)
-        icon.setBounds(0,0,dp(46),dp(46))
-        logo.setCompoundDrawables(icon,null,null,null)
+        val blank = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        blank.setBounds(0,0,dp(46),dp(46))
+        logo.setCompoundDrawables(blank,null,null,null)
+        logo.post {
+            if (logo.isAttachedToWindow) {
+                val icon = getDrawable(applicationInfo.icon)
+                icon?.setBounds(0,0,dp(46),dp(46))
+                logo.setCompoundDrawables(icon,null,null,null)
+            }
+        }
         logo.gravity = Gravity.CENTER_VERTICAL
         logo.typeface = Typeface.SERIF
         pane.removeView(logo)
@@ -175,10 +186,11 @@ class FinanceActivity : ComponentActivity() {
         back.isEnabled = false
         resultToken = ""
         bank = ""
-        header(if (vault.exists()) "Unlock your accounts" else "Connect Mercury with Plaid")
+        val linked = vault.exists()
+        header(if (linked) "Unlock your accounts" else "Connect Mercury with Plaid")
         if (error.isNotEmpty()) text(error,16,Color.rgb(155,59,35))
         text(book + "  ·  Mercury",17,teal,true)
-        if (vault.exists()) {
+        if (linked) {
             action("Unlock") { authenticate() }
             action("Plaid settings",false) { settings() }
         } else {
@@ -189,14 +201,21 @@ class FinanceActivity : ComponentActivity() {
         action("Test hardware vault",false) { checkVault() }
         val next = if (book == "Personal") "Company" else "Personal"
         action("Switch to " + next,false) { book = next; home() }
-        if (getSharedPreferences("finance-link",MODE_PRIVATE).contains("origin"))
-            text("Disconnect any previous computer connection separately before linking the same login.",14)
-        for (old in listOf("Personal","Company")) {
-            val direct = Vault(this,"finance.mercury.v1." + old)
-            if (direct.exists()) {
-                text("Revoke your old $old API token in Mercury. It cannot be used with Plaid.",14)
-                action("Delete old $old token from phone",false) {
-                    try { direct.remove(); home() } catch (_: Exception) { failed() }
+        val currentPage = page
+        checks.execute {
+            val origin = getSharedPreferences("finance-link",MODE_PRIVATE).contains("origin")
+            val oldTokens = listOf("Personal","Company").mapNotNull { old ->
+                val direct = Vault(this,"finance.mercury.v1." + old)
+                if (direct.exists()) old to direct else null
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing || page != currentPage) return@runOnUiThread
+                if (origin) text("Disconnect any previous computer connection separately before linking the same login.",14)
+                for ((old,direct) in oldTokens) {
+                    text("Revoke your old $old API token in Mercury. It cannot be used with Plaid.",14)
+                    action("Delete old $old token from phone",false) {
+                        try { direct.remove(); home() } catch (_: Exception) { failed() }
+                    }
                 }
             }
         }
