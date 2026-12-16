@@ -8,8 +8,8 @@ import java.time.LocalDate
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 
-internal data class Account(val id: String, val title: String, val balance: String)
-internal data class Entry(val at: String, val account: String, val name: String, val amount: String, val status: String)
+internal data class Account(val id: String, val title: String, val balance: String, val type:String?=null)
+internal data class Entry(val at: String, val account: String, val name: String, val amount: String, val status: String, val id:String?=null, val accountId:String?=null)
 internal class PlaidFailure(val reason: String) : IOException()
 
 internal class Plaid(private val state: JsonObject, private val active: () -> Boolean = { true }, private val send: (String,JsonObject) -> JsonObject = ::post) {
@@ -110,6 +110,7 @@ internal class Plaid(private val state: JsonObject, private val active: () -> Bo
         catch (e: PlaidFailure) { if (e.reason != "INVALID_ACCESS_TOKEN") throw e }
         state.remove(book)
         Dashboard.clear(state,book)
+        for(prefix in listOf("ledger","removed","cursor"))state.remove("$prefix:$book")
     }
 
     fun accounts(book: String) = call("accounts/get") {
@@ -118,7 +119,66 @@ internal class Plaid(private val state: JsonObject, private val active: () -> Bo
         val a = it.asJsonObject
         val mask = a.field("mask")
         Account(a.get("account_id").asString, a.field("name") + if (mask.isEmpty()) "" else "  ••" + mask,
-            a.getAsJsonObject("balances").money("current"))
+            a.getAsJsonObject("balances").money("current"), a.field("type"))
+    }
+
+    // Stage all pages together. The caller seals state and its corresponding Dashboard in one vault write.
+    fun sync(book:String,accounts:List<Account>,previous:Dashboard?):List<Entry> {
+        val checkpoint=state.get("cursor:$book")?.asString
+        val titles=accounts.associate { it.id to it.title }
+        for (attempt in 0..2) {
+            val result=linkedMapOf<String,Entry>()
+            if (checkpoint!=null) {
+                check(previous!=null)
+                previous.rows.forEach { result[requireNotNull(it.id)]=it }
+            }
+            val ledger=Ledger.read(state,book)
+            val removed=state.getAsJsonObject("removed:$book")?.deepCopy() ?: JsonObject()
+            var cursor=checkpoint
+            try {
+                var pages=0
+                do {
+                    check(active() && ++pages<=500)
+                    val response=call("transactions/sync") {
+                        addProperty("access_token",token(book))
+                        addProperty("count",500)
+                        cursor?.let { addProperty("cursor",it) }
+                    }
+                    for (item in response.getAsJsonArray("removed")) {
+                        val id=item.asJsonObject["transaction_id"].asString
+                        result.remove(id)
+                        removed.addProperty(id,true)
+                    }
+                    for (kind in listOf("added","modified")) for (item in response.getAsJsonArray(kind)) {
+                        val t=item.asJsonObject
+                        val id=t["transaction_id"].asString
+                        val account=t["account_id"].asString
+                        val title=checkNotNull(titles[account])
+                        val pending=t.field("pending_transaction_id")
+                        if (pending.isNotEmpty() && pending!=id) {
+                            result.remove(pending)
+                            ledger.edits.remove(pending)?.let { ledger.edits.putIfAbsent(id,it) }
+                        }
+                        removed.remove(id)
+                        result[id]=Entry(t.field("date"),title,t.field("merchant_name").ifBlank{t.field("name")},
+                            t.money("amount",true),if(t["pending"].asBoolean)"Pending" else "Posted",id,account)
+                    }
+                    val next=response["next_cursor"].asString
+                    val more=response["has_more"].asBoolean
+                    check(!more || next!=cursor)
+                    cursor=next
+                } while(more)
+                check(active())
+                if(checkpoint==null && result.isEmpty() && !previous?.rows.isNullOrEmpty())throw PlaidFailure("PRODUCT_NOT_READY")
+                ledger.save(state,book)
+                state.addProperty("cursor:$book",cursor)
+                state.add("removed:$book",removed)
+                return result.values.sortedByDescending { it.at }
+            } catch(e:PlaidFailure) {
+                if (e.reason!="TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION" || attempt==2)throw e
+            }
+        }
+        error("Incomplete sync")
     }
 
     fun history(book: String, accounts: List<Account>, active: () -> Boolean): List<Entry> {
