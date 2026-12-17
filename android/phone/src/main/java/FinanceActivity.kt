@@ -1,5 +1,6 @@
 package org.moqui.mrfinance
 
+import java.math.BigDecimal
 import android.app.KeyguardManager
 import android.content.Intent
 import android.graphics.Color
@@ -48,7 +49,7 @@ class FinanceActivity : ComponentActivity() {
     private var token: ByteArray? = null
     private var prompt: CancellationSignal? = null
     private var legacy = false
-    private enum class Task { VIEW, LINK, FINISH, REMOVE, RESET, SAVE }
+    private enum class Task { CACHED, VIEW, LINK, FINISH, REMOVE, RESET, SAVE }
     private var task = Task.VIEW
     private var linking = false
     private var updating = false
@@ -85,14 +86,18 @@ class FinanceActivity : ComponentActivity() {
         scroll = ScrollView(this).apply { setBackgroundColor(Color.rgb(248,249,247)); isFillViewport = true }
         pane = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24),dp(26),dp(24),dp(36)) }
         scroll.addView(pane)
-        ViewCompat.setOnApplyWindowInsetsListener(scroll) { v, w ->
+        val shell=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        shell.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
+        dock=LinearLayout(this).apply{setBackgroundColor(Color.WHITE)}
+        shell.addView(dock,-1,-2)
+        ViewCompat.setOnApplyWindowInsetsListener(shell) { v, w ->
             val b = w.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
             v.setPadding(b.left,b.top,b.right,b.bottom)
             w
         }
         if (SDK_INT >= 29) scroll.importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
         scroll.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-        setContentView(scroll)
+        setContentView(shell)
         onBackPressedDispatcher.addCallback(this,back)
 
         home()
@@ -150,6 +155,8 @@ class FinanceActivity : ComponentActivity() {
         secretInput = null
         pane.removeAllViews()
         scroll.scrollTo(0,0)
+        dock.removeAllViews();dock.visibility=View.GONE
+        pane.setPadding(dp(24),dp(26),dp(24),dp(36))
         val logo = text("  Mr. Finance",23,ink,true)
         val blank = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
         blank.setBounds(0,0,dp(46),dp(46))
@@ -173,7 +180,7 @@ class FinanceActivity : ComponentActivity() {
     }
     private fun home(error: String = "") {
         generation++
-        balances=emptyMap();currency="USD";ledger=Ledger();proposed=null;undoLedger=null;filter="";reviewOnly=false;tab="Home";month=java.time.YearMonth.now()
+        limit=40;merchant=null;balances=emptyMap();currency="USD";ledger=Ledger();proposed=null;undoLedger=null;filter="";reviewOnly=false;tab="Home";month=java.time.YearMonth.now()
         org.moqui.mobile.IssueReport.stopSharing()
         setup = false
         sensitive = false
@@ -192,7 +199,8 @@ class FinanceActivity : ComponentActivity() {
         if (error.isNotEmpty()) text(error,16,Color.rgb(155,59,35))
         text(book + "  ·  Mercury",17,teal,true)
         if (linked) {
-            action("Unlock") { authenticate() }
+            action("Unlock saved accounts") { authenticate(Task.CACHED) }
+            action("Unlock and refresh",false) { authenticate() }
             action("Plaid settings",false) { settings() }
         } else {
             text("Use your own Plaid Trial to see balances and 30 days of transactions on this phone.")
@@ -444,7 +452,7 @@ class FinanceActivity : ComponentActivity() {
         resultToken = ""
         bank = ""
         back.isEnabled = false
-        header(if (work == Task.VIEW) "Opening accounts…" else "Checking Plaid…")
+        header(if (work == Task.VIEW || work==Task.CACHED) "Opening accounts…" else "Checking Plaid…")
         pane.addView(ProgressBar(this))
         fun show(block: () -> Unit) = runOnUiThread {
             if (generation == id && !isDestroyed && !isFinishing) {
@@ -503,7 +511,7 @@ class FinanceActivity : ComponentActivity() {
                         return@Thread
                     }
                     Task.FINISH -> api.exchange(view,publicToken,institution) { session.persist() }
-                    Task.VIEW -> if (!connected) {
+                    Task.CACHED,Task.VIEW -> if (!connected) {
                         show {
                             header("Connect " + view)
                             text("Select Mercury. Sign in and choose your accounts. Use each login in only one view.")
@@ -513,12 +521,16 @@ class FinanceActivity : ComponentActivity() {
                         return@Thread
                     }
                 }
-                if (work == Task.VIEW) {
+                if (work == Task.VIEW || work == Task.CACHED) {
                     org.moqui.mobile.IssueReport.trace("L00")
                     saved = try { Dashboard.read(session.state,view) }
                         catch (e: Exception) { org.moqui.mobile.IssueReport.trace("L02"); throw e }
                     org.moqui.mobile.IssueReport.trace("L01")
                     saved?.let { copy ->
+                        if(work==Task.CACHED){
+                            show { balances=copy.balances.orEmpty();ledger=savedLedger;dashboard(copy.accounts,copy.rows,emptyList(),copy.label()) }
+                            return@Thread
+                        }
                         show { balances=copy.balances.orEmpty(); ledger=savedLedger; dashboard(copy.accounts,copy.rows,emptyList(),copy.label() + " · Refreshing…") }
                     }
                 }
@@ -588,87 +600,259 @@ class FinanceActivity : ComponentActivity() {
         imeOptions=android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         pane.addView(this)
     }
-    private fun dashboard(accounts:List<Account>,rows:List<Entry>,missing:List<String>,status:String="") {
-        armLock()
-        header("$book · $tab")
-        if(status.isNotEmpty())text(status,14,teal,true)
-        missing.forEach { text(it) }
+    private lateinit var dock: LinearLayout
+    private val coral=Color.rgb(180,58,46)
+    private var merchant:String?=null
+    private var limit=40
+    private fun box(parent:LinearLayout=pane,row:Boolean=false,card:Boolean=false):LinearLayout{
+        val v=LinearLayout(this)
+        v.orientation=if(row) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        if(row)v.gravity=Gravity.CENTER_VERTICAL
+        if(card){
+            v.background=android.graphics.drawable.GradientDrawable().apply{cornerRadius=dp(17).toFloat();setColor(Color.WHITE)}
+            v.setPadding(dp(16),dp(12),dp(16),dp(12))
+        }
+        parent.addView(v,LinearLayout.LayoutParams(-1,-2).apply{if(card)topMargin=dp(12)})
+        return v
+    }
+    private fun label(parent:LinearLayout,s:String,size:Int=15,c:Int=ink,bold:Boolean=false,flex:Boolean=false):TextView{
+        val v=TextView(this)
+        v.text=s;v.textSize=size.toFloat();v.setTextColor(c)
+        v.typeface=Typeface.create(if(bold)"sans-serif-medium" else "sans-serif",Typeface.NORMAL)
+        v.setPadding(0,dp(4),0,dp(4))
+        parent.addView(v,if(flex)LinearLayout.LayoutParams(0,-2,1f) else LinearLayout.LayoutParams(-2,-2))
+        return v
+    }
+    private fun tap(v:View,run:()->Unit){
+        v.minimumHeight=dp(48);v.isFocusable=true;v.filterTouchesWhenObscured=true
+        v.setOnClickListener{run()}
+        val a=obtainStyledAttributes(intArrayOf(android.R.attr.selectableItemBackground))
+        v.foreground=a.getDrawable(0);a.recycle()
+    }
+    private fun line(parent:LinearLayout,left:String,right:String,c:Int=ink,run:(()->Unit)?=null){
+        val v=box(parent,true)
+        label(v,left,15,ink,true,true)
+        label(v,right,15,c,true)
+        if(run!=null){label(v,"  ›",19,gray);tap(v,run)}
+    }
+    private fun money(n:BigDecimal):String{
+        val fmt=java.text.NumberFormat.getCurrencyInstance(java.util.Locale.US)
+        val unit=runCatching{java.util.Currency.getInstance(currency)}.getOrNull()?:return "$n $currency"
+        fmt.currency=unit
+        fmt.maximumFractionDigits=unit.defaultFractionDigits.coerceIn(0,4)
+        fmt.minimumFractionDigits=fmt.maximumFractionDigits
+        return fmt.format(n)
+    }
+    private fun track(parent:LinearLayout,used:BigDecimal,total:BigDecimal){
+        val p=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal)
+        p.max=1000
+        p.progress=if(total.signum()>0)(used.toDouble()/total.toDouble()*1000).toInt().coerceIn(0,1000) else if(used.signum()>0)1000 else 0
+        p.progressTintList=android.content.res.ColorStateList.valueOf(if(used>total)coral else teal)
+        parent.addView(p,-1,dp(14))
+    }
+    private fun nav(redraw:()->Unit){
+        dock.removeAllViews();dock.visibility=View.VISIBLE
+        val icons=listOf("M3 10L12 3L21 10V21H15V14H9V21H3Z","M2 8L12 3L22 8ZM5 11V18M12 11V18M19 11V18M2 21H22",
+            "M2 5H22V19H2ZM2 10H22M6 15H10","M4 21V13H7V21ZM10 21V4H13V21ZM16 21V9H19V21Z","M3 5L9 3L15 6L21 4V19L15 21L9 18L3 20ZM9 3V18M15 6V21")
+        listOf("Home","Accounts","Transactions","Cash flow","Budget").forEachIndexed{i,name->
+            val active=tab==name
+            val tint=if(active)teal else gray
+            val cell=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;isSelected=active}
+            val glyph=androidx.core.graphics.PathParser.createPathFromPathData(icons[i])
+            val paint=android.graphics.Paint(1).apply{color=tint;style=android.graphics.Paint.Style.STROKE;strokeWidth=if(active)2.4f else 1.6f;strokeJoin=android.graphics.Paint.Join.ROUND}
+            cell.addView(object:View(this){
+                override fun onDraw(c:android.graphics.Canvas){
+                    c.scale(width/24f,height/24f);c.drawPath(glyph,paint)
+                }
+            },dp(22),dp(22))
+            label(cell,if(i==0)"Dashboard" else name,10,tint,active).apply{
+                gravity=Gravity.CENTER;maxLines=1;layoutParams.width=-1
+                setAutoSizeTextTypeUniformWithConfiguration(8,11,1,android.util.TypedValue.COMPLEX_UNIT_SP)
+            }
+            tap(cell){tab=name;filter="";merchant=null;limit=40;reviewOnly=false;redraw()}
+            dock.addView(cell,LinearLayout.LayoutParams(0,dp(66),if(i==2)1.35f else 1f))
+        }
+    }
+    private fun chart(parent:LinearLayout,values:List<BigDecimal>,bars:Boolean=false){
+        if(values.size<2)return
+        val hi=if(bars) values.maxOrNull()!!.max(BigDecimal.ZERO) else values.maxOrNull()!!
+        val lo=if(bars) values.minOrNull()!!.min(BigDecimal.ZERO) else values.minOrNull()!!
+        val span=(hi-lo).toFloat().coerceAtLeast(.01f)
+        val paint=android.graphics.Paint(1)
+        parent.addView(object:View(this){
+            override fun onDraw(c:android.graphics.Canvas){
+                fun y(n:BigDecimal)=dp(7)+(hi-n).toFloat()/span*(height-dp(14))
+                val base=if(bars)y(BigDecimal.ZERO) else height-dp(7).toFloat()
+                paint.color=Color.LTGRAY;paint.strokeWidth=1f
+                c.drawLine(0f,base,width.toFloat(),base,paint)
+                if(bars){
+                    val slot=width.toFloat()/values.size
+                    values.forEachIndexed{i,n->
+                        paint.color=if(n.signum()<0)coral else teal
+                        c.drawRoundRect((i+.19f)*slot,minOf(y(n),base),(i+.81f)*slot,maxOf(y(n),base),5f,5f,paint)
+                    }
+                }else{
+                    val path=android.graphics.Path()
+                    values.forEachIndexed{i,n->if(i==0)path.moveTo(0f,y(n)) else path.lineTo(i.toFloat()*width/values.lastIndex,y(n))}
+                    paint.color=teal;paint.strokeWidth=dp(2).toFloat();paint.style=android.graphics.Paint.Style.STROKE
+                    c.drawPath(path,paint)
+                    path.lineTo(width.toFloat(),height.toFloat());path.lineTo(0f,height.toFloat());path.close()
+                    paint.style=android.graphics.Paint.Style.FILL
+                    paint.shader=android.graphics.LinearGradient(0f,0f,0f,height.toFloat(),0x3500675c,0x0000675c,android.graphics.Shader.TileMode.CLAMP)
+                    c.drawPath(path,paint);paint.shader=null
+                }
+            }
+        },-1,dp(108))
+    }
+    private fun dashboard(accounts:List<Account>,rows:List<Entry>,missing:List<String>,status:String=""){
+        armLock();page++
+        pane.removeAllViews();scroll.scrollTo(0,0)
+        pane.setPadding(dp(14),dp(6),dp(14),dp(26))
         fun redraw()=dashboard(accounts,rows,missing,status)
-        val currencies=rows.mapNotNull { it.amount.substringAfter(" ","").takeIf { c -> c.isNotBlank() } }.distinct()
-        if (currencies.isNotEmpty() && currency !in currencies) currency=currencies.first()
-        val subset=rows.filter { it.at.startsWith("$month-") && it.amount.substringAfter(" ","")==currency }
+        nav(::redraw)
+        val top=box(row=true)
+        label(top,book,14,teal,true).also{it.gravity=Gravity.CENTER;tap(it){home()}}
+        label(top,if(tab=="Home")"Dashboard" else tab,18,ink,true,true).gravity=Gravity.CENTER
+        top.addView(org.moqui.mobile.IssueReport.menu(this).apply{setTextColor(ink)},dp(48),dp(48))
+        if(status.isNotEmpty())label(pane,status,12,gray)
+        missing.forEach{label(pane,it,14,coral)}
+        val currencies=(rows.map{it.amount}+accounts.map{it.balance}).map{it.substringAfter(" ","")}.filter{it.isNotBlank()}.distinct()
+        if(currencies.isNotEmpty() && currency !in currencies)currency=currencies.first()
+        val subset=rows.filter{it.at.startsWith("$month-") && it.amount.endsWith(" $currency")}
         val summary=ledger.calculate(rows,month,currency)
         val key="$month $currency"
         val plan=ledger.plans[key]
-        val zero=java.math.BigDecimal.ZERO
-        val assigned=plan?.limits?.values?.fold(zero,java.math.BigDecimal::add)?:zero
-        val nav=HorizontalScrollView(this)
-        val tabs=LinearLayout(this)
-        for(name in listOf("Home","Transactions","Budget","Cash flow","Accounts")){
-            tabs.addView(Button(this,null,android.R.attr.borderlessButtonStyle).apply{
-                setText(name);isAllCaps=false;setTextColor(if(name==tab) teal else ink)
-                setOnClickListener { tab=name;filter="";reviewOnly=false;redraw() }
-            })
+        val zero=BigDecimal.ZERO
+        val assigned=plan?.limits?.values?.fold(zero,BigDecimal::add)?:zero
+        val period=month.format(java.time.format.DateTimeFormatter.ofPattern("MMMM yyyy"))
+        fun transactions(category:String="",review:Boolean=false,all:String?=null){
+            tab="Transactions";filter=category;reviewOnly=review;merchant=all;limit=40;redraw()
         }
-        nav.addView(tabs);pane.addView(nav)
-        if(tab!="Accounts"){
-            val line=LinearLayout(this)
-            fun navButton(label:String,run:()->Unit) {
-                line.addView(Button(this).apply { setText(label);setOnClickListener { run();redraw() } },LinearLayout.LayoutParams(0,-2,1f))
+        val dates=box(row=true)
+        fun step(symbol:String,desc:String,change:()->Unit){
+            label(dates,symbol,24,teal,true).apply{
+                gravity=Gravity.CENTER;minimumWidth=dp(48);contentDescription=desc
+                tap(this){change();limit=40;redraw()}
             }
-            navButton("‹"){month=month.minusMonths(1)}
-            navButton(currency){if(currencies.isNotEmpty())currency=currencies[(currencies.indexOf(currency)+1)%currencies.size]}
-            navButton("›"){month=month.plusMonths(1)}
-            pane.addView(line)
-            text("$month · $currency",18,ink,true)
-            if(subset.isEmpty())text("No available transactions for this period.")
         }
-        fun transactions(category:String="",review:Boolean=false){
-            tab="Transactions";filter=category;reviewOnly=review;redraw()
+        val dated=tab!="Accounts" && merchant==null
+        if(dated)step("‹","Previous month"){month=month.minusMonths(1)}
+        label(dates,if(dated)period else if(merchant!=null)"All months" else "Current balances",16,ink,true,true).apply{
+            gravity=Gravity.CENTER
+            if(dated)tap(this){month=java.time.YearMonth.now();redraw()}
         }
-        when(tab){
-            "Home","Cash flow" -> {
-                text("Posted cash flow",15)
-                text("${summary.income-summary.spent} $currency",30,teal,true)
-                text("Income ${summary.income}   ·   Spending ${summary.spent}")
-                text("Net pending spend ${summary.pending} · excluded from totals")
-                text("Unreviewed credits count as income. Categorize refunds to offset spending.",14)
-                if(plan!=null)text("Budget remaining ${assigned-summary.spent}")
-                else action("Create a budget",false){tab="Budget";redraw()}
-                action("Review ${summary.review} transactions"){transactions(review=true)}
-                for((name,value) in summary.spending)action("$name  ·  $value",false){transactions(name)}
-                action("See all transactions",false){transactions()}
-                if(tab=="Cash flow"){
-                    text("Monthly comparisons · posted only",17,ink,true)
-                    for(i in 0L..5L){
-                        val m=month.minusMonths(i)
-                        if(rows.none{it.at.startsWith("$m-")&&it.status=="Posted"&&it.amount.endsWith(" $currency")}){
-                            text("$m  ·  No posted records",14); continue
-                        }
-                        val totals=ledger.calculate(rows,m,currency)
-                        action("$m  ·  Net ${totals.income-totals.spent}",false){month=m;transactions()}
-                        text("Income ${totals.income}  ·  Spent ${totals.spent}",14)
-                    }
+        if(currencies.size>1)label(dates,"$currency ▾",13,teal,true).apply{
+            gravity=Gravity.CENTER;tap(this){currency=currencies[(currencies.indexOf(currency)+1)%currencies.size];redraw()}
+        }
+        if(dated)step("›","Next month"){month=month.plusMonths(1)}
+        if(tab=="Home" || tab=="Accounts"){
+            val net=Dashboard.net(accounts)?.get(currency)?.toBigDecimalOrNull()
+            val worth=box(card=true)
+            line(worth,"Net worth","Linked · $currency",gray){tab="Accounts";redraw()}
+            label(worth,net?.let(::money)?:"Unavailable",29,ink,true)
+            val series=balances.toSortedMap().mapNotNull{(m,v)->v[currency]?.toBigDecimalOrNull()?.let{m to it}}.takeLast(12)
+            if(series.size>=2){
+                val change=series.last().second-series.first().second
+                label(worth,"${money(change)}   ·   ${series.first().first} – ${series.last().first}",13,if(change.signum()<0)coral else teal)
+                chart(worth,series.map{it.second})
+            }else label(worth,"Monthly history starts with two saved balances.",13,gray)
+            if(tab=="Accounts"){
+                accounts.filter{it.balance.endsWith(" $currency")}.groupBy{it.type?:"Other"}.forEach{(type,list)->
+                    val group=box(card=true)
+                    label(group,type.replaceFirstChar{it.uppercase()},17,ink,true)
+                    for(a in list)line(group,a.title,a.balance){transactions(a.title)}
                 }
-                val repeated=rows.filter { it.status=="Posted" && it.amount.endsWith(" $currency") && it.amount.startsWith("-") && ledger.choice(it)?.excluded!=true }
-                    .groupBy { it.name }.filter { (name,items)->name.isNotBlank() && items.map{it.at.take(7)}.distinct().size>=3 }
-                if(repeated.isNotEmpty())text("Possible recurring charges · verify dates",17,ink,true)
-                repeated.keys.take(8).forEach { name->action(name,false){transactions(name)} }
+                if(series.isNotEmpty()){
+                    val history=box(card=true)
+                    label(history,"Monthly balances",17,ink,true)
+                    series.reversed().forEach{(m,value)->line(history,m,money(value))}
+                }
+                action("Manage accounts",false){authenticate(Task.LINK)}
             }
-            "Transactions" -> {
-                val query=input("Merchant, account or category",filter)
-                action("Search",false){filter=query.text.toString().trim();redraw()}
-                action(if(reviewOnly)"Show all" else "Needs review",false){reviewOnly=!reviewOnly;redraw()}
-                val visible=subset.filter { r->
-                    val d=ledger.choice(r)
-                    (!reviewOnly || d==null && r.status=="Posted") &&
-                        listOf(r.name,r.account,d?.category?:"Uncategorized",d?.split.orEmpty(),r.status).any { it.contains(filter,true) }
-                }.sortedBy { ledger.choice(it)!=null }
-                fun page(start:Int){
-                    for(r in visible.drop(start).take(40)){
-                        val old=ledger.choice(r)
-                        action(r.name+" · "+r.amount,false){
-                            val id=r.id ?: return@action text("Refresh once to enable edits.").let{}
+        }
+        if(tab=="Home" || tab=="Cash flow"){
+            if(tab=="Home"){
+                val review=box(card=true)
+                line(review,"Transactions",if(summary.review>0)"${summary.review} to review" else "View all",teal){transactions(review=summary.review>0)}
+                subset.sortedByDescending{it.at}.take(3).forEach{r->line(review,r.name,r.amount.substringBefore(' ').toBigDecimalOrNull()?.let(::money)?:r.amount,gray){transactions(r.name)}}
+                if(subset.isEmpty())label(review,"No transactions for $period",14,gray)
+            }
+            val flow=box(card=true)
+            line(flow,"Cash flow",period,gray){tab="Cash flow";redraw()}
+            val net=summary.income-summary.spent
+            label(flow,money(net),28,if(net.signum()<0)coral else teal,true)
+            val history=(5L downTo 0L).map{month.minusMonths(it)}.filter{m->rows.any{it.at.startsWith("$m-") && it.status=="Posted" && it.amount.endsWith(" $currency")}}
+                .map{it to ledger.calculate(rows,it,currency)}
+            if(tab=="Cash flow" && history.size>1){
+                chart(flow,history.map{it.second.income-it.second.spent},true)
+                val months=box(flow,true)
+                history.forEach{label(months,it.first.format(java.time.format.DateTimeFormatter.ofPattern("MMM")),12,gray,false,true).gravity=Gravity.CENTER}
+            }
+            line(flow,"Income",money(summary.income),teal)
+            line(flow,"Expenses",money(summary.spent),coral)
+            label(flow,"Posted only · Pending spend ${money(summary.pending)}",12,gray)
+            if(tab=="Home"){
+                val b=box(card=true)
+                line(b,"Budget",if(plan==null)"Create" else "${money(assigned-summary.spent)} left",teal){tab="Budget";redraw()}
+                if(plan!=null)track(b,summary.spent,assigned)
+            }else{
+                label(flow,"Unreviewed credits count as income. Categorize refunds to offset spending.",13,gray)
+                val months=box(card=true)
+                label(months,"Monthly net",17,ink,true)
+                history.reversed().forEach{(m,t)->line(months,m.toString(),money(t.income-t.spent)){month=m;transactions()}}
+            }
+            if(summary.spending.isNotEmpty()){
+                val spending=box(card=true)
+                label(spending,"Spending by category",17,ink,true)
+                summary.spending.entries.sortedByDescending{it.value}.forEach{(name,amount)->
+                    line(spending,name,money(amount)){transactions(name)}
+                    track(spending,amount,summary.spent)
+                }
+            }
+            val repeat=rows.filter{it.status=="Posted" && it.amount.endsWith(" $currency") && it.amount.startsWith("-") && ledger.choice(it)?.excluded!=true}
+                .groupBy{it.name}.filter{(name,items)->name.isNotBlank() && items.map{it.at.take(7)}.distinct().size>=3}
+            if(repeat.isNotEmpty()){
+                val recurring=box(card=true)
+                label(recurring,"Possible recurring charges",17,ink,true)
+                repeat.forEach{(name,items)->line(recurring,name,items.maxBy{it.at}.at,gray){transactions(name,all=name)}}
+            }
+        }
+        if(tab=="Transactions"){
+            val query=input("Search merchants, accounts or categories",filter)
+            val controls=box(row=true)
+            fun search(){filter=query.text.toString().trim();limit=40;redraw()}
+            query.imeOptions=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            query.setOnEditorActionListener{_,id,_->if(id==android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH){search();true}else false}
+            label(controls,if(reviewOnly)"Show all" else "Needs review",14,teal,true,true).also{it.gravity=Gravity.CENTER_VERTICAL;tap(it){reviewOnly=!reviewOnly;search()}}
+            label(controls,"Search",14,teal,true).also{it.gravity=Gravity.CENTER;tap(it){search()}}
+            val visible=rows.filter{r->
+                val d=ledger.choice(r)
+                (merchant!=null || r.at.startsWith("$month-")) && r.amount.endsWith(" $currency") &&
+                (!reviewOnly || d==null && r.status=="Posted") &&
+                listOf(r.name,r.account,d?.category?:"Uncategorized",d?.split.orEmpty(),r.status).any{it.contains(filter,true)}
+            }.sortedByDescending{it.at}
+            if(visible.isEmpty())label(box(card=true),"No matching transactions",16,gray)
+            visible.take(limit).groupBy{it.at}.forEach{(date,items)->
+                val daily=box(card=true)
+                val total=items.filter{it.status=="Posted" && ledger.choice(it)?.excluded!=true}.sumOf{it.amount.substringBefore(' ').toBigDecimalOrNull()?:zero}
+                val dayLabel=runCatching{java.time.LocalDate.parse(date).format(java.time.format.DateTimeFormatter.ofPattern("MMM d, yyyy"))}.getOrDefault(date)
+                line(daily,dayLabel,if(visible.size>limit && date==visible[limit].at)"…" else money(total),gray)
+                items.forEach{r->
+                    val old=ledger.choice(r)
+                    val row=box(daily,true)
+                    val badge=label(row,r.name.trim().take(1).uppercase(),14,teal,true)
+                    badge.gravity=Gravity.CENTER
+                    badge.background=android.graphics.drawable.GradientDrawable().apply{shape=android.graphics.drawable.GradientDrawable.OVAL;setColor(Color.rgb(226,241,236))}
+                    badge.layoutParams=LinearLayout.LayoutParams(dp(32),dp(32)).apply{marginEnd=dp(10)}
+                    val name=box(row)
+                    name.layoutParams=LinearLayout.LayoutParams(0,-2,1f)
+                    label(name,r.name,16,ink,true)
+                    val tag=if(old?.excluded==true)"Excluded" else if(r.status=="Pending")"Pending" else old?.category?:"Review"
+                    label(name,"$tag · ${r.account}",12,gray)
+                    val amount=r.amount.substringBefore(' ').toBigDecimalOrNull()
+                    label(row,amount?.let(::money)?:r.amount,15,if(amount!=null && amount>zero)teal else ink,true)
+                    tap(row) detail@{
+                            val id=r.id ?: return@detail text("Refresh once to enable edits.").let{}
                             header(r.name);text(r.amount+" · "+r.at+" · "+r.status)
                             val category=input("Category or Income",old?.category.orEmpty())
                             val note=input("Note",old?.note.orEmpty())
@@ -694,63 +878,96 @@ class FinanceActivity : ComponentActivity() {
                                 }
                             }
                             action("Back",false){redraw()}
-                        }
-                        text(r.at+" · "+r.account+" · "+r.status+" · "+(if(old?.excluded==true)"Excluded" else old?.category?:"Review"),14)
+
                     }
-                    if(visible.size>start+40)action("Show more",false){pane.removeViewAt(pane.childCount-1);page(start+40)}
                 }
-                page(0)
             }
-            "Budget" -> {
-                val prior=ledger.plans["${month.minusMonths(1)} $currency"]
-                val income=input("Expected income",plan?.income?.toPlainString().orEmpty())
-                val goals=input("Goal contributions",plan?.goals?.toPlainString()?:"0")
-                text("One category per line, for example Groceries = 400")
-                fun lines(p:Plan?)=p?.limits?.entries?.joinToString("\n"){"${it.key} = ${it.value}"}.orEmpty()
-                val limits=input("Category = amount",lines(plan),4)
-                if(prior!=null)action("Copy prior month",false){
-                    limits.setText(lines(prior));income.setText(prior.income.toPlainString());goals.setText(prior.goals.toPlainString())
+            if(visible.size>limit)action("Show more",false){val y=scroll.scrollY;limit+=40;redraw();scroll.post{scroll.scrollTo(0,y)}}
+        }
+        if(tab=="Budget"){
+            val summaryBox=box(card=true)
+            if(plan!=null){
+                val left=plan.income-plan.goals-assigned
+                line(summaryBox,"Left to budget",money(left),if(left<zero)coral else teal)
+                line(summaryBox,"Income",money(plan.income))
+                line(summaryBox,"Goals",money(plan.goals))
+                track(summaryBox,summary.spent,assigned)
+                line(summaryBox,"Spent ${money(summary.spent)}","${money(assigned-summary.spent)} left",if(summary.spent>assigned)coral else teal)
+                val categories=box(card=true)
+                label(categories,"Category budgets",17,ink,true)
+                (plan.limits.keys+summary.spending.keys).forEach{name->
+                    val cap=plan.limits[name]?:zero
+                    val used=summary.spending[name]?:zero
+                    line(categories,name,"${money(cap-used)} left",if(used>cap)coral else teal){transactions(name)}
+                    track(categories,used,cap)
+                    label(categories,"${money(used)} spent of ${money(cap)}",12,gray)
                 }
-                plan?.limits?.forEach{(name,limit)->text("$name · ${limit-(summary.spending[name]?:zero)} of $limit left")}
-                action("Preview budget"){
+            }else label(summaryBox,"Plan your income, goals and spending for $period.",17,ink,true)
+            fun editBudget(source:Plan?){
+                header("Budget · $period")
+                fun numeric(v:EditText):EditText{
+                    v.inputType=InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                    return v
+                }
+                label(pane,"Expected income · $currency",14,gray)
+                val income=numeric(input("Income",source?.income?.toPlainString()?:summary.income.toPlainString()))
+                label(pane,"Goal contributions",14,gray)
+                val goals=numeric(input("Goals",source?.goals?.toPlainString()?:"0"))
+                val fields=box(card=true)
+                line(fields,"Category","Limit")
+                val entries=mutableListOf<Pair<EditText,EditText>>()
+                fun add(name:String="",value:String=""){
+                    val row=box(fields,true)
+                    fun field(h:String,v:String,w:Float)=EditText(this).apply{
+                        hint=h;setText(v);textSize=15f;isSingleLine=true;isSaveEnabled=false
+                        imeOptions=android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                        row.addView(this,LinearLayout.LayoutParams(0,-2,w))
+                    }
+                    val title=field("Category",name,1.45f)
+                    val amount=numeric(field("Amount",value,1f))
+                    val item=title to amount
+                    entries.add(item)
+                    val remove=label(row,"×",20,gray)
+                    remove.minimumWidth=dp(44);remove.gravity=Gravity.CENTER;remove.contentDescription="Remove $name"
+                    tap(remove){entries.remove(item);fields.removeView(row)}
+                }
+                source?.limits?.forEach{(name,cap)->add(name,cap.toPlainString())}
+                if(source==null)summary.spending.keys.filter{it!="Uncategorized"}.forEach{add(it)}
+                if(entries.isEmpty())add()
+                action("Add category",false){add()}
+                action("Review budget"){
                     val next=runCatching{
-                        val data=linkedMapOf<String,java.math.BigDecimal>()
-                        for(line in limits.text.lines().filter{it.isNotBlank()}){
-                            val name=line.substringBefore('=').trim()
-                            val amount=line.substringAfter('=').trim().toBigDecimal()
-                            require('=' in line && name.isNotBlank() && name !in data && amount>=zero)
-                            data[name]=amount
+                        val limits=linkedMapOf<String,BigDecimal>()
+                        for((title,amount) in entries){
+                            val name=title.text.toString().trim()
+                            val value=amount.text.toString()
+                            if(value.isBlank())continue
+                            val n=value.toBigDecimal()
+                            require(n>=zero && name.isNotEmpty() && limits.keys.none{it.equals(name,true)})
+                            limits[name]=n
                         }
-                        Plan(income.text.toString().toBigDecimal(),data,goals.text.toString().toBigDecimal()).also{
-                            require(it.income>=zero && it.goals>=zero)
-                        }
+                        Plan(income.text.toString().toBigDecimal(),limits,goals.text.toString().toBigDecimal()).also{require(it.income>=zero && it.goals>=zero)}
                     }.getOrNull()
-                    if(next==null)text("Check amounts and duplicate categories.")
-                    else {
-                        val left=next.income-next.goals-next.limits.values.fold(zero,java.math.BigDecimal::add)
-                        header("Review $key");text("Left to assign $left",22,teal,true)
-                        next.limits.forEach{(name,value)->text("$name · $value")}
+                    if(next==null)Toast.makeText(this,"Check amounts and duplicate categories.",Toast.LENGTH_LONG).show()
+                    else{
+                        header("Review · $period")
+                        val preview=box(card=true)
+                        line(preview,"Income",money(next.income))
+                        line(preview,"Goals",money(next.goals))
+                        next.limits.forEach{(name,value)->line(preview,name,money(value))}
+                        val left=next.income-next.goals-next.limits.values.fold(zero,BigDecimal::add)
+                        line(preview,"Left to budget",money(left),if(left<zero)coral else teal)
                         action("Save budget"){commit{it.plans[key]=next}}
+                        action("Edit",false){editBudget(next)}
                         action("Cancel",false){redraw()}
                     }
                 }
+                action("Cancel",false){redraw()}
             }
-            "Accounts" -> {
-                text("Linked net worth",18,ink,true)
-                val net=Dashboard.net(accounts)
-                if(net==null)text("Refresh to check balances and account types. Totals unavailable.")
-                else net.forEach{(unit,total)->text("$total $unit",25,teal,true)}
-                if(balances.isNotEmpty()){
-                    text("Last complete balance each month",15,ink,true)
-                    balances.toSortedMap(reverseOrder()).forEach{(date,units)->
-                        units.forEach{(unit,total)->text("$date   ·   $total $unit",14)}
-                    }
-                }
-                for(a in accounts){text(a.title,15,teal,true);text(a.balance,23,ink,true)}
-                action("Add or manage accounts",false){authenticate(Task.LINK)}
-            }
+            action(if(plan==null)"Create budget" else "Edit budget"){editBudget(plan)}
+            ledger.plans["${month.minusMonths(1)} $currency"]?.let{prior->action("Copy prior month",false){editBudget(prior)}}
         }
-        undoLedger?.let { old->action("Undo last change",false){ proposed=old;authenticate(Task.SAVE) } }
+        undoLedger?.let{old->action("Undo last change",false){proposed=old;authenticate(Task.SAVE)}}
         if(!status.endsWith("Refreshing…"))action("Refresh",false){authenticate()}
         action("Lock",false){home()}
     }

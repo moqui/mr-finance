@@ -45,6 +45,22 @@ class LedgerTest {
         assertTrue(state.getAsJsonObject("removed:Personal").has("s"))
     }
 
+    @Test fun cursorCycleStopsWithoutMovingCheckpoint() {
+        val state=Plaid.project("a","b")
+        state.addProperty("Personal","one")
+        state.addProperty("cursor:Personal","start")
+        val before=state.toString()
+        var calls=0
+        val api=Plaid(state){_,_ ->
+            val next=if(++calls==1)"another" else "start"
+            JsonParser.parseString("""{"added":[],"modified":[],"removed":[],"next_cursor":"$next","has_more":true}""").asJsonObject
+        }
+        val result=runCatching { api.sync("Personal",emptyList(),Dashboard(1,emptyList(),emptyList())) }
+        assertTrue(result.isFailure)
+        assertEquals(2,calls)
+        assertEquals(before,state.toString())
+    }
+
     @Test fun separateAssetsAndDebts() {
         val rows=listOf(Account("a","Checking","100 USD","depository"),Account("b","Loan","40 USD","loan"),Account("c","Credit","-1 EUR","credit"))
         assertEquals(mapOf("USD" to "60","EUR" to "1"),Dashboard.net(rows))

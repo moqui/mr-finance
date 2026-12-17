@@ -135,6 +135,7 @@ internal class Plaid(private val state: JsonObject, private val active: () -> Bo
             val ledger=Ledger.read(state,book)
             val removed=state.getAsJsonObject("removed:$book")?.deepCopy() ?: JsonObject()
             var cursor=checkpoint
+            val visited=setOfNotNull(checkpoint).toMutableSet()
             try {
                 var pages=0
                 do {
@@ -165,7 +166,7 @@ internal class Plaid(private val state: JsonObject, private val active: () -> Bo
                     }
                     val next=response["next_cursor"].asString
                     val more=response["has_more"].asBoolean
-                    check(!more || next!=cursor)
+                    check(next.isNotBlank() && (!more || visited.add(next))) { "Invalid sync cursor" }
                     cursor=next
                 } while(more)
                 check(active())
