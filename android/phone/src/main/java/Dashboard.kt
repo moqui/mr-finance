@@ -6,13 +6,14 @@ import java.text.DateFormat
 import java.util.Date
 
 /** This lives only inside the authenticated envelope. Each view keeps its last complete read. */
-internal data class Dashboard(val savedAt: Long, val accounts: List<Account>, val rows: List<Entry>, var balances:Map<String,Map<String,String>>?=null) {
+internal data class Dashboard(val savedAt: Long, val accounts: List<Account>, val rows: List<Entry>, var balances:Map<String,Map<String,String>>?=null,
+    val updated:Map<String,Long>?=null,val stale:List<String>?=null) {
     fun label() = "Saved " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(savedAt))
     fun save(state: JsonObject, book: String) {
         require(state.has(book))
         val old=read(state,book)?.balances.orEmpty()
         val month=java.time.Instant.ofEpochMilli(savedAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString().take(7)
-        val amounts=net(accounts)
+        val amounts=if(stale.isNullOrEmpty())net(accounts) else null
         balances=if(amounts==null) old else (old+(month to amounts)).toSortedMap().entries.toList().takeLast(120).associate{it.toPair()}
         state.add("dashboard:$book", codec.toJsonTree(this))
     }

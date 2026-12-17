@@ -17,9 +17,23 @@ The banking tests use simulated responses. Verify authenticated unlock on your d
 5. Tap **Save and open Plaid**. Unlock the phone. Choose your institution and authorize your accounts in Link. Unlock again to finish.
 6. Tap **Refresh** if Plaid is preparing your history. Use **Add or manage accounts** to change account selection.
 
-Choose **Switch to Company** before linking a business login. Use one institution login per view.
+Choose **Switch to Company** before linking a business login. Use each institution login only once.
 Both views share one project and phone unlock. Linking the same login twice can consume an extra Trial slot.
 Use **Plaid settings → Disconnect** for each view before deleting saved keys. Deleting local data cannot revoke a Plaid connection.
+
+## Combine institutions
+
+1. Open **Accounts** and tap **Add another bank**.
+2. Enter a unique nickname. Continue to Plaid and select a different login.
+3. Open **Connections** on the Accounts tab to change account selection or sign in again.
+
+Each connection keeps its own sync position. An unavailable institution retains its last saved data.
+Check the warning and timestamp before using combined totals. Refresh after unlock to update balances.
+Disconnect additional banks before the primary bank. Disconnecting an additional bank removes its transactions and linked goals.
+Historical net worth snapshots remain. Linking the same login twice can duplicate balances.
+
+Open **Review** on the dashboard to check possible duplicates and transfers. The app excludes entries only after confirmation.
+High-confidence categories appear automatically. Saved merchant rules and individual corrections take priority.
 
 ## Plan and review your finances
 

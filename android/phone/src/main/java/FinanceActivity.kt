@@ -50,6 +50,10 @@ class FinanceActivity : ComponentActivity() {
     private var prompt: CancellationSignal? = null
     private var legacy = false
     private enum class Task { CACHED, VIEW, LINK, FINISH, REMOVE, RESET, SAVE, HOLDINGS }
+    private var banks=listOf<Connection>()
+    private var selectedBank:String?=null
+    private var pendingBankName=""
+    private var staleBanks=emptyList<String>()
     private var task = Task.VIEW
     private var linking = false
     private var updating = false
@@ -180,6 +184,7 @@ class FinanceActivity : ComponentActivity() {
     }
     private fun home(error: String = "") {
         generation++
+        selectedBank=null;pendingBankName="";banks=emptyList();staleBanks=emptyList()
         reportQuery="";reportMonths=6;reportGroup=0;limit=40;merchant=null;balances=emptyMap();currency="USD";ledger=Ledger();proposed=null;undoLedger=null;filter="";reviewOnly=false;tab="Home";month=java.time.YearMonth.now()
         org.moqui.mobile.IssueReport.stopSharing()
         setup = false
@@ -447,6 +452,8 @@ class FinanceActivity : ComponentActivity() {
         val edit=proposed
         proposed=null
         val view = book
+        val source=selectedBank?:view
+        val alias=pendingBankName
         val publicToken = resultToken
         val institution = bank
         resultToken = ""
@@ -467,22 +474,34 @@ class FinanceActivity : ComponentActivity() {
                 val api = Plaid(session.state, active = {
                     generation == id && android.os.SystemClock.elapsedRealtime() < deadline
                 })
-                val connected = api.connected(view)
+                val connections=Connections(session.state,view)
+                val connected = api.connected(source)
+                var sources=connections.all
+                fun present(snapshot:Dashboard,status:String=snapshot.label(),activeLedger:Ledger,errors:List<String> = emptyList()){
+                    banks=sources
+                    selectedBank=null
+                    pendingBankName=""
+                    staleBanks=snapshot.stale.orEmpty()
+                    balances=snapshot.balances.orEmpty()
+                    ledger=activeLedger
+                    dashboard(snapshot.accounts,snapshot.rows,errors,status)
+                }
                 val savedLedger=Ledger.read(session.state,view)
                 when (work) {
                     Task.HOLDINGS -> {
                         val copy=checkNotNull(Dashboard.read(session.state,view))
                         saved=copy
-                        val positions=api.holdings(view)
+                        val bank=sources.single{it.key==source}
+                        val positions=api.holdings(source).map{(k,p)->bank.prefix+k to p.copy(account=bank.prefix+p.account)}.toMap()
                         val next=savedLedger.draft()
-                        next.holdings.entries.removeAll{it.value.account!=null}
+                        next.holdings.entries.removeAll{it.value.account!=null && bank.owns(it.value.account)}
                         next.holdings.putAll(positions)
                         check(generation==id)
                         next.save(session.state,view)
                         session.persist()
                         show {
-                            ledger=next;undoLedger=null
-                            dashboard(copy.accounts,copy.rows,emptyList(),copy.label()+" · Holdings updated")
+                            undoLedger=null
+                            present(copy,copy.label()+" · Holdings updated",next)
                         }
                         return@Thread
                     }
@@ -508,15 +527,19 @@ class FinanceActivity : ComponentActivity() {
                     }
                     Task.REMOVE -> {
                         if (connected) {
-                            api.remove(view)
+                            if(source==view && sources.size>1){
+                                show{home("Disconnect additional banks from Accounts first.")}
+                                return@Thread
+                            }
+                            connections.disconnect(api,source)
                             session.persist()
                         }
                         show { home(if (connected) "Disconnected." else "No connection for this view.") }
                         return@Thread
                     }
                     Task.LINK -> {
-                        val linkToken = api.link(view,anyBank=true)
-                        if (!connected) session.persist()
+                        val linkToken = api.link(source,anyBank=true)
+                        if (!connected && source==view) session.persist()
                         show {
                             updating = connected
                             val config = LinkTokenConfiguration.Builder().token(linkToken).build()
@@ -526,7 +549,15 @@ class FinanceActivity : ComponentActivity() {
                         }
                         return@Thread
                     }
-                    Task.FINISH -> api.exchange(view,publicToken,institution) { session.persist() }
+                    Task.FINISH -> {
+                        if(source!=view){
+                            check(source.startsWith("$view/") && api.connected(view) && alias.isNotBlank())
+                            session.state.addProperty("name:$source",alias)
+                            session.state.addProperty("select:$source",true)
+                        }
+                        api.exchange(source,publicToken,institution) { session.persist() }
+                        sources=Connections(session.state,view).all
+                    }
                     Task.CACHED,Task.VIEW -> if (!connected) {
                         show {
                             header("Connect " + view)
@@ -537,49 +568,34 @@ class FinanceActivity : ComponentActivity() {
                         return@Thread
                     }
                 }
-                if (work == Task.VIEW || work == Task.CACHED) {
+                if (work == Task.VIEW || work == Task.CACHED || work==Task.FINISH) {
                     org.moqui.mobile.IssueReport.trace("L00")
                     saved = try { Dashboard.read(session.state,view) }
                         catch (e: Exception) { org.moqui.mobile.IssueReport.trace("L02"); throw e }
                     org.moqui.mobile.IssueReport.trace("L01")
                     saved?.let { copy ->
                         if(work==Task.CACHED){
-                            show { balances=copy.balances.orEmpty();ledger=savedLedger;dashboard(copy.accounts,copy.rows,emptyList(),copy.label()) }
+                            show { present(copy,activeLedger=savedLedger) }
                             return@Thread
                         }
-                        show { balances=copy.balances.orEmpty(); ledger=savedLedger; dashboard(copy.accounts,copy.rows,emptyList(),copy.label() + " · Refreshing…") }
+                        show { present(copy,copy.label()+" · Refreshing…",savedLedger) }
                     }
                 }
-                val accounts = api.accounts(view)
-                val warnings = mutableListOf<String>()
-                val rows = try { api.sync(view,accounts,saved) }
-                    catch (e: Exception) { warnings.add(explain(e)); emptyList() }
-                if (generation != id) return@Thread
-                if (warnings.isEmpty()) {
-                    try {
-                        org.moqui.mobile.IssueReport.trace("W00")
-                        Dashboard(System.currentTimeMillis(),accounts,rows).save(session.state,view)
-                        session.persist()
-                        org.moqui.mobile.IssueReport.trace("W01")
-                    } catch (_: Exception) {
-                        org.moqui.mobile.IssueReport.trace("W02")
-                        warnings.add("Could not save this update for offline use.")
-                    }
-                } else if (saved != null) {
-                    val previous = saved
-                    show { dashboard(previous.accounts,previous.rows,warnings,previous.label()) }
-                    return@Thread
-                }
+                val fresh=Connections(session.state,view).refresh(api,System.currentTimeMillis(),saved)
+                if(generation!=id)return@Thread
+                org.moqui.mobile.IssueReport.trace("W00")
+                fresh.save(session.state,view)
+                session.persist()
+                org.moqui.mobile.IssueReport.trace("W01")
                 val updated=Ledger.read(session.state,view)
-                val history=Dashboard.read(session.state,view)?.balances.orEmpty()
-                show { undoLedger=null;balances=history;ledger=updated;dashboard(accounts,rows,warnings) }
+                show { undoLedger=null;present(fresh,activeLedger=updated) }
             } catch (e: Exception) {
                 if(work==Task.SAVE) org.moqui.mobile.IssueReport.trace("D02")
                 val message = if(work==Task.SAVE)"Could not confirm your local change. Unlock and verify it." else explain(e)
                 val previous = saved
                 show {
                     if (previous == null) home(message)
-                    else dashboard(previous.accounts,previous.rows,listOf(message),previous.label() + " · Refresh unavailable")
+                    else { selectedBank=null;pendingBankName="";dashboard(previous.accounts,previous.rows,listOf(message),previous.label() + " · Refresh unavailable") }
                 }
             } finally {
                 session.close()
@@ -871,7 +887,8 @@ class FinanceActivity : ComponentActivity() {
         action("Sync holdings with Plaid",false){
             header("Sync investments")
             text("Requires Investments access for this connection. Your Plaid project may incur charges. Sync replaces linked holdings and keeps manual entries.")
-            action("Sync now"){authenticate(Task.HOLDINGS)}
+            if(banks.size<=1)action("Sync now"){authenticate(Task.HOLDINGS)}
+            else banks.forEach{bank->action("Sync "+bank.name){selectedBank=bank.key;authenticate(Task.HOLDINGS)}}
             action("Cancel",false,redraw)
         }
     }
@@ -976,6 +993,7 @@ class FinanceActivity : ComponentActivity() {
         label(top,if(tab=="Home")"Dashboard" else tab,18,ink,true,true).gravity=Gravity.CENTER
         top.addView(org.moqui.mobile.IssueReport.menu(this).apply{setTextColor(ink)},dp(48),dp(48))
         if(status.isNotEmpty())label(pane,status,12,gray)
+        staleBanks.forEach{label(pane,"Refresh failed · $it",14,coral)}
         missing.forEach{label(pane,it,14,coral)}
         val currencies=(rows.map{it.amount}+accounts.map{it.balance}).map{it.substringAfter(" ","")}.filter{it.isNotBlank()}.plus(ledger.holdings.values.map{it.currency}+ledger.goals.values.map{it.currency}+ledger.bills.values.map{it.currency}+ledger.assets.values.map{it.currency}).distinct()
         if(currencies.isNotEmpty() && currency !in currencies)currency=currencies.first()
@@ -996,9 +1014,9 @@ class FinanceActivity : ComponentActivity() {
                 tap(this){change();limit=40;redraw()}
             }
         }
-        val dated=tab !in listOf("Accounts","Investments","Goals") && merchant==null
+        val dated=tab !in listOf("Accounts","Investments","Goals","Review") && merchant==null
         if(dated)step("‹","Previous month"){month=month.minusMonths(1)}
-        label(dates,if(dated)period else if(merchant!=null)"All months" else "Current balances",16,ink,true,true).apply{
+        label(dates,if(dated)period else if(merchant!=null || tab=="Review")"All months" else "Current balances",16,ink,true,true).apply{
             gravity=Gravity.CENTER
             if(dated)tap(this){month=java.time.YearMonth.now();redraw()}
         }
@@ -1014,6 +1032,43 @@ class FinanceActivity : ComponentActivity() {
             "Investments"->investments(accounts,::redraw)
             "Recurring"->calendar(rows,::redraw)
             "Reports"->reports(rows,::redraw)
+        }
+        if(tab=="Home" || tab=="Review"){
+            val pairs=ledger.matches(rows,currency)
+            if(tab=="Review"){
+                if(pairs.isEmpty())label(box(card=true),"No more possible matches",16,teal,true)
+                pairs.take(10).forEach{pair->
+                    val card=box(card=true)
+                    label(card,if(pair.transfer)"Possible transfer" else "Possible duplicate",16,ink,true)
+                    for(r in listOf(pair.first,pair.second)){
+                        line(card,r.name,r.amount)
+                        label(card,r.at+" · "+r.account,13,gray)
+                    }
+                    fun exclude(items:List<Entry>){
+                        commit{next->items.forEach{r->
+                            next.edits[r.id!!]=(ledger.choice(r)?:Decision("")).copy(excluded=true)
+                        }}
+                    }
+                    if(pair.transfer)line(card,"Exclude both as transfer","Confirm",teal){exclude(listOf(pair.first,pair.second))}
+                    else{
+                        line(card,"Exclude first","Confirm",teal){exclude(listOf(pair.first))}
+                        line(card,"Exclude second","Confirm",teal){exclude(listOf(pair.second))}
+                    }
+                    line(card,"Keep both","Dismiss",gray){commit{it.dismissed.add(pair.key)}}
+                }
+            }else{
+                val upcoming=ledger.bills.values.filter{it.currency==currency}.flatMap{b->b.dates(month).map{it to b}}
+                    .filter{it.first>=java.time.LocalDate.now()}.minByOrNull{it.first}
+                val remaining=assigned+ledger.carry(rows,month,currency).values.sumOf{it}-summary.spent
+                if(pairs.isNotEmpty() || upcoming!=null || plan!=null && remaining<zero || staleBanks.isNotEmpty()){
+                    val attention=box(card=true)
+                    label(attention,"Needs attention",16,ink,true)
+                    if(staleBanks.isNotEmpty())line(attention,"Check connections","Accounts",coral){visit("Accounts")}
+                    if(pairs.isNotEmpty())line(attention,"Possible matches","Review",teal){visit("Review")}
+                    if(plan!=null && remaining<zero)line(attention,"Over budget",money(-remaining),coral){visit("Budget")}
+                    if(upcoming!=null)line(attention,upcoming.second.name+" · "+upcoming.first,money(upcoming.second.amount),teal){visit("Recurring")}
+                }
+            }
         }
         if(tab=="Home" || tab=="Accounts"){
             val hasManual=ledger.assets.values.any{it.currency==currency}
@@ -1054,7 +1109,39 @@ class FinanceActivity : ComponentActivity() {
                     label(history,"Monthly balances",17,ink,true)
                     series.reversed().forEach{(m,value)->line(history,m,money(value))}
                 }
-                action("Manage accounts",false){authenticate(Task.LINK)}
+                val linkedBanks=box(card=true)
+                label(linkedBanks,"Connections",17,ink,true)
+                for(bank in banks){
+                    line(linkedBanks,bank.name,"Manage",teal){
+                        header(bank.name)
+                        text("Select accounts or sign in again for this connection.")
+                        action("Manage accounts"){selectedBank=bank.key;authenticate(Task.LINK)}
+                        if(bank.key!=book){
+                            action("Disconnect",false){
+                                header("Disconnect "+bank.name+"?")
+                                text("This revokes the connection and removes its transactions, linked goals and holdings. Historical net worth snapshots remain.")
+                                action("Confirm disconnect"){selectedBank=bank.key;authenticate(Task.REMOVE)}
+                                action("Cancel",false,::redraw)
+                            }
+                        }
+                        action("Back",false,::redraw)
+                    }
+                }
+                action("Add another bank"){
+                    header("Add another bank")
+                    text("Connect a different login to $book. Linking the same accounts twice can duplicate balances and consume another Plaid slot.")
+                    val name=input("Bank nickname")
+                    action("Continue to Plaid"){
+                        val value=name.text.toString().trim()
+                        if(value.length !in 1..32 || banks.any{it.name.equals(value,true)})name.error="Choose a unique name up to 32 characters."
+                        else{
+                            selectedBank=book+"/"+java.util.UUID.randomUUID()
+                            pendingBankName=value
+                            authenticate(Task.LINK)
+                        }
+                    }
+                    action("Cancel",false,::redraw)
+                }
             }
         }
         if(tab=="Home" || tab=="Cash flow"){
@@ -1136,7 +1223,7 @@ class FinanceActivity : ComponentActivity() {
                     val name=box(row)
                     name.layoutParams=LinearLayout.LayoutParams(0,-2,1f)
                     label(name,r.name,16,ink,true)
-                    val tag=if(old?.excluded==true)"Excluded" else if(r.status=="Pending")"Pending" else old?.category?:"Review"
+                    val tag=if(r.suggested!=null && r.id !in ledger.edits && r.name.lowercase() !in ledger.rules)"Auto · "+r.suggested else if(old?.excluded==true)"Excluded" else if(r.status=="Pending")"Pending" else old?.category?:"Review"
                     label(name,"$tag · ${r.account}",12,gray)
                     val amount=r.amount.substringBefore(' ').toBigDecimalOrNull()
                     label(row,amount?.let(::money)?:r.amount,15,if(amount!=null && amount>zero)teal else ink,true)
