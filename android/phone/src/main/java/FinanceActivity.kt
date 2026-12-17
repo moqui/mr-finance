@@ -40,13 +40,15 @@ class FinanceActivity : ComponentActivity() {
     }
     private var secretInput: EditText? = null
     private var book = "Personal"
-    private val vault get() = Vault(this)
+    private val vault by lazy { Vault(this) }
+    private var page = 0
+    private val checks = java.util.concurrent.Executors.newSingleThreadExecutor()
     @Volatile private var generation = 0
     private var setup = false
     private var token: ByteArray? = null
     private var prompt: CancellationSignal? = null
     private var legacy = false
-    private enum class Task { VIEW, LINK, FINISH, REMOVE, RESET }
+    private enum class Task { VIEW, LINK, FINISH, REMOVE, RESET, SAVE }
     private var task = Task.VIEW
     private var linking = false
     private var updating = false
@@ -79,7 +81,6 @@ class FinanceActivity : ComponentActivity() {
     private lateinit var scroll: ScrollView
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (android.os.Build.VERSION.SDK_INT >= 31) window.setHideOverlayWindows(true)
         scroll = ScrollView(this).apply { setBackgroundColor(Color.rgb(248,249,247)); isFillViewport = true }
         pane = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24),dp(26),dp(24),dp(36)) }
@@ -114,6 +115,7 @@ class FinanceActivity : ComponentActivity() {
         prompt?.cancel()
         scroll.removeCallbacks(idleLock)
         probe?.let { runCatching { it.store.remove() } }
+        checks.shutdownNow()
         super.onDestroy()
     }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
@@ -138,25 +140,41 @@ class FinanceActivity : ComponentActivity() {
                 setColor(if (primary) teal else Color.rgb(229,241,238))
             }
             setTextColor(if (primary) Color.WHITE else teal)
-            setOnClickListener { run() }
+            setOnClickListener { org.moqui.mobile.IssueReport.trace(if (primary) "A11" else "A12"); run() }
         }
         pane.addView(button, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(12) })
     }
     private fun header(title: String) {
+        page++
         secretInput?.text?.clear()
         secretInput = null
         pane.removeAllViews()
         scroll.scrollTo(0,0)
         val logo = text("  Mr. Finance",23,ink,true)
-        val icon = applicationInfo.loadIcon(packageManager)
-        icon.setBounds(0,0,dp(46),dp(46))
-        logo.setCompoundDrawables(icon,null,null,null)
+        val blank = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        blank.setBounds(0,0,dp(46),dp(46))
+        logo.setCompoundDrawables(blank,null,null,null)
+        logo.post {
+            if (logo.isAttachedToWindow) {
+                val icon = getDrawable(applicationInfo.icon)
+                icon?.setBounds(0,0,dp(46),dp(46))
+                logo.setCompoundDrawables(icon,null,null,null)
+            }
+        }
         logo.gravity = Gravity.CENTER_VERTICAL
         logo.typeface = Typeface.SERIF
+        pane.removeView(logo)
+        pane.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(logo,LinearLayout.LayoutParams(0,-2,1f))
+            addView(org.moqui.mobile.IssueReport.menu(this@FinanceActivity).apply { setTextColor(ink) },dp(48),dp(48))
+        })
         text(title,29,ink,true)
     }
     private fun home(error: String = "") {
         generation++
+        balances=emptyMap();currency="USD";ledger=Ledger();proposed=null;undoLedger=null;filter="";reviewOnly=false;tab="Home";month=java.time.YearMonth.now()
+        org.moqui.mobile.IssueReport.stopSharing()
         setup = false
         sensitive = false
         scroll.removeCallbacks(idleLock)
@@ -169,11 +187,12 @@ class FinanceActivity : ComponentActivity() {
         back.isEnabled = false
         resultToken = ""
         bank = ""
-        header(if (vault.exists()) "Unlock your accounts" else "Connect Mercury with Plaid")
+        val linked = vault.exists()
+        header(if (linked) "Unlock your accounts" else "Connect Mercury with Plaid")
         if (error.isNotEmpty()) text(error,16,Color.rgb(155,59,35))
         text(book + "  ·  Mercury",17,teal,true)
-        if (vault.exists()) {
-            action("Open accounts") { authenticate() }
+        if (linked) {
+            action("Unlock") { authenticate() }
             action("Plaid settings",false) { settings() }
         } else {
             text("Use your own Plaid Trial to see balances and 30 days of transactions on this phone.")
@@ -183,14 +202,21 @@ class FinanceActivity : ComponentActivity() {
         action("Test hardware vault",false) { checkVault() }
         val next = if (book == "Personal") "Company" else "Personal"
         action("Switch to " + next,false) { book = next; home() }
-        if (getSharedPreferences("finance-link",MODE_PRIVATE).contains("origin"))
-            text("Disconnect any previous computer connection separately before linking the same login.",14)
-        for (old in listOf("Personal","Company")) {
-            val direct = Vault(this,"finance.mercury.v1." + old)
-            if (direct.exists()) {
-                text("Revoke your old $old API token in Mercury. It cannot be used with Plaid.",14)
-                action("Delete old $old token from phone",false) {
-                    try { direct.remove(); home() } catch (_: Exception) { failed() }
+        val currentPage = page
+        checks.execute {
+            val origin = getSharedPreferences("finance-link",MODE_PRIVATE).contains("origin")
+            val oldTokens = listOf("Personal","Company").mapNotNull { old ->
+                val direct = Vault(this,"finance.mercury.v1." + old)
+                if (direct.exists()) old to direct else null
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing || page != currentPage) return@runOnUiThread
+                if (origin) text("Disconnect any previous computer connection separately before linking the same login.",14)
+                for ((old,direct) in oldTokens) {
+                    text("Revoke your old $old API token in Mercury. It cannot be used with Plaid.",14)
+                    action("Delete old $old token from phone",false) {
+                        try { direct.remove(); home() } catch (_: Exception) { failed() }
+                    }
                 }
             }
         }
@@ -410,13 +436,15 @@ class FinanceActivity : ComponentActivity() {
         }
             finally { raw?.fill(0) }
         val work = task
+        val edit=proposed
+        proposed=null
         val view = book
         val publicToken = resultToken
         val institution = bank
         resultToken = ""
         bank = ""
         back.isEnabled = false
-        header("Checking Plaid…")
+        header(if (work == Task.VIEW) "Opening accounts…" else "Checking Plaid…")
         pane.addView(ProgressBar(this))
         fun show(block: () -> Unit) = runOnUiThread {
             if (generation == id && !isDestroyed && !isFinishing) {
@@ -425,13 +453,29 @@ class FinanceActivity : ComponentActivity() {
             }
         }
         Thread {
+            var saved: Dashboard? = null
             try {
                 val deadline = android.os.SystemClock.elapsedRealtime() + 90_000
                 val api = Plaid(session.state, active = {
                     generation == id && android.os.SystemClock.elapsedRealtime() < deadline
                 })
                 val connected = api.connected(view)
+                val savedLedger=Ledger.read(session.state,view)
                 when (work) {
+                    Task.SAVE -> {
+                        val copy=checkNotNull(Dashboard.read(session.state,view))
+                        checkNotNull(edit)
+                        check(generation==id)
+                        edit.save(session.state,view)
+                        session.persist()
+                        org.moqui.mobile.IssueReport.trace("D01")
+                        show {
+                            balances=copy.balances.orEmpty();undoLedger=savedLedger;ledger=edit
+                            dashboard(copy.accounts,copy.rows,emptyList(),copy.label()+" · Saved locally")
+                            org.moqui.mobile.IssueReport.trace("U01")
+                        }
+                        return@Thread
+                    }
                     Task.RESET -> {
                         if (api.connected("Personal") || api.connected("Company")) throw PlaidFailure("LINKED")
                         store.remove()
@@ -469,41 +513,245 @@ class FinanceActivity : ComponentActivity() {
                         return@Thread
                     }
                 }
+                if (work == Task.VIEW) {
+                    org.moqui.mobile.IssueReport.trace("L00")
+                    saved = try { Dashboard.read(session.state,view) }
+                        catch (e: Exception) { org.moqui.mobile.IssueReport.trace("L02"); throw e }
+                    org.moqui.mobile.IssueReport.trace("L01")
+                    saved?.let { copy ->
+                        show { balances=copy.balances.orEmpty(); ledger=savedLedger; dashboard(copy.accounts,copy.rows,emptyList(),copy.label() + " · Refreshing…") }
+                    }
+                }
                 val accounts = api.accounts(view)
                 val warnings = mutableListOf<String>()
-                val rows = try { api.history(view, accounts) { generation == id } }
+                val rows = try { api.sync(view,accounts,saved) }
                     catch (e: Exception) { warnings.add(explain(e)); emptyList() }
-                show { dashboard(accounts,rows,warnings) }
+                if (generation != id) return@Thread
+                if (warnings.isEmpty()) {
+                    try {
+                        org.moqui.mobile.IssueReport.trace("W00")
+                        Dashboard(System.currentTimeMillis(),accounts,rows).save(session.state,view)
+                        session.persist()
+                        org.moqui.mobile.IssueReport.trace("W01")
+                    } catch (_: Exception) {
+                        org.moqui.mobile.IssueReport.trace("W02")
+                        warnings.add("Could not save this update for offline use.")
+                    }
+                } else if (saved != null) {
+                    val previous = saved
+                    show { dashboard(previous.accounts,previous.rows,warnings,previous.label()) }
+                    return@Thread
+                }
+                val updated=Ledger.read(session.state,view)
+                val history=Dashboard.read(session.state,view)?.balances.orEmpty()
+                show { balances=history;ledger=updated;dashboard(accounts,rows,warnings) }
             } catch (e: Exception) {
-                val message = explain(e)
-                show { home(message) }
+                if(work==Task.SAVE) org.moqui.mobile.IssueReport.trace("D02")
+                val message = if(work==Task.SAVE)"Could not confirm your local change. Unlock and verify it." else explain(e)
+                val previous = saved
+                show {
+                    if (previous == null) home(message)
+                    else dashboard(previous.accounts,previous.rows,listOf(message),previous.label() + " · Refresh unavailable")
+                }
             } finally {
                 session.close()
                 busy.set(false)
             }
         }.start()
     }
-    private fun dashboard(accounts: List<Account>, rows: List<Entry>, missing: List<String>) {
+    private var balances=emptyMap<String,Map<String,String>>()
+    private var ledger=Ledger()
+    private var month=java.time.YearMonth.now()
+    private var currency="USD"
+    private var tab="Home"
+    private var filter=""
+    private var reviewOnly=false
+    private var undoLedger:Ledger?=null
+    private var proposed:Ledger?=null
+    private fun commit(change:(Ledger)->Unit) {
+        if(busy.get()) { text("Refresh is still running. Try again shortly."); return }
+        val next=ledger.copy(edits=ledger.edits.toMutableMap(),plans=ledger.plans.toMutableMap(),rules=ledger.rules.toMutableMap())
+        change(next)
+        proposed=next
+        org.moqui.mobile.IssueReport.trace("I00")
+        authenticate(Task.SAVE)
+    }
+    private fun input(hintText:String,initial:String="",lines:Int=1)=EditText(this).apply {
+        hint=hintText
+        contentDescription=hintText
+        setText(initial)
+        isSaveEnabled=false
+        setMinLines(lines)
+        setSingleLine(lines==1)
+        inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+            (if(lines>1) InputType.TYPE_TEXT_FLAG_MULTI_LINE else 0)
+        imeOptions=android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        pane.addView(this)
+    }
+    private fun dashboard(accounts:List<Account>,rows:List<Entry>,missing:List<String>,status:String="") {
         armLock()
-        header(book + " accounts")
-        for (a in accounts) {
-            text(a.title,15,teal,true)
-            text(a.balance,23,ink,true)
+        header("$book · $tab")
+        if(status.isNotEmpty())text(status,14,teal,true)
+        missing.forEach { text(it) }
+        fun redraw()=dashboard(accounts,rows,missing,status)
+        val currencies=rows.mapNotNull { it.amount.substringAfter(" ","").takeIf { c -> c.isNotBlank() } }.distinct()
+        if (currencies.isNotEmpty() && currency !in currencies) currency=currencies.first()
+        val subset=rows.filter { it.at.startsWith("$month-") && it.amount.substringAfter(" ","")==currency }
+        val summary=ledger.calculate(rows,month,currency)
+        val key="$month $currency"
+        val plan=ledger.plans[key]
+        val zero=java.math.BigDecimal.ZERO
+        val assigned=plan?.limits?.values?.fold(zero,java.math.BigDecimal::add)?:zero
+        val nav=HorizontalScrollView(this)
+        val tabs=LinearLayout(this)
+        for(name in listOf("Home","Transactions","Budget","Cash flow","Accounts")){
+            tabs.addView(Button(this,null,android.R.attr.borderlessButtonStyle).apply{
+                setText(name);isAllCaps=false;setTextColor(if(name==tab) teal else ink)
+                setOnClickListener { tab=name;filter="";reviewOnly=false;redraw() }
+            })
         }
-        action("Refresh") { authenticate() }
-        action("Add or manage accounts",false) { authenticate(Task.LINK) }
-        action("Lock",false) { home() }
-        text("Transactions · Last 30 days",20,ink,true)
-        for (warning in missing) text(warning)
-        if (rows.isEmpty() && missing.isEmpty()) text("No transactions in this period.")
-        fun page(start: Int) {
-            val end = minOf(start+40,rows.size)
-            for (row in rows.subList(start,end)) {
-                text(row.name + "   " + row.amount,16,ink,true)
-                text(row.at.take(10) + "  ·  " + row.account + "  ·  " + row.status,14)
+        nav.addView(tabs);pane.addView(nav)
+        if(tab!="Accounts"){
+            val line=LinearLayout(this)
+            fun navButton(label:String,run:()->Unit) {
+                line.addView(Button(this).apply { setText(label);setOnClickListener { run();redraw() } },LinearLayout.LayoutParams(0,-2,1f))
             }
-            if (end < rows.size) action("Show more",false) { pane.removeViewAt(pane.childCount-1); page(end) }
+            navButton("‹"){month=month.minusMonths(1)}
+            navButton(currency){if(currencies.isNotEmpty())currency=currencies[(currencies.indexOf(currency)+1)%currencies.size]}
+            navButton("›"){month=month.plusMonths(1)}
+            pane.addView(line)
+            text("$month · $currency",18,ink,true)
+            if(subset.isEmpty())text("No available transactions for this period.")
         }
-        page(0)
+        fun transactions(category:String="",review:Boolean=false){
+            tab="Transactions";filter=category;reviewOnly=review;redraw()
+        }
+        when(tab){
+            "Home","Cash flow" -> {
+                text("Posted cash flow",15)
+                text("${summary.income-summary.spent} $currency",30,teal,true)
+                text("Income ${summary.income}   ·   Spending ${summary.spent}")
+                text("Net pending spend ${summary.pending} · excluded from totals")
+                text("Unreviewed credits count as income. Categorize refunds to offset spending.",14)
+                if(plan!=null)text("Budget remaining ${assigned-summary.spent}")
+                else action("Create a budget",false){tab="Budget";redraw()}
+                action("Review ${summary.review} transactions"){transactions(review=true)}
+                for((name,value) in summary.spending)action("$name  ·  $value",false){transactions(name)}
+                action("See all transactions",false){transactions()}
+                if(tab=="Cash flow"){
+                    text("Monthly comparisons · posted only",17,ink,true)
+                    for(i in 0L..5L){
+                        val m=month.minusMonths(i)
+                        if(rows.none{it.at.startsWith("$m-")&&it.status=="Posted"&&it.amount.endsWith(" $currency")}){
+                            text("$m  ·  No posted records",14); continue
+                        }
+                        val totals=ledger.calculate(rows,m,currency)
+                        action("$m  ·  Net ${totals.income-totals.spent}",false){month=m;transactions()}
+                        text("Income ${totals.income}  ·  Spent ${totals.spent}",14)
+                    }
+                }
+                val repeated=rows.filter { it.status=="Posted" && it.amount.endsWith(" $currency") && it.amount.startsWith("-") && ledger.choice(it)?.excluded!=true }
+                    .groupBy { it.name }.filter { (name,items)->name.isNotBlank() && items.map{it.at.take(7)}.distinct().size>=3 }
+                if(repeated.isNotEmpty())text("Possible recurring charges · verify dates",17,ink,true)
+                repeated.keys.take(8).forEach { name->action(name,false){transactions(name)} }
+            }
+            "Transactions" -> {
+                val query=input("Merchant, account or category",filter)
+                action("Search",false){filter=query.text.toString().trim();redraw()}
+                action(if(reviewOnly)"Show all" else "Needs review",false){reviewOnly=!reviewOnly;redraw()}
+                val visible=subset.filter { r->
+                    val d=ledger.choice(r)
+                    (!reviewOnly || d==null && r.status=="Posted") &&
+                        listOf(r.name,r.account,d?.category?:"Uncategorized",d?.split.orEmpty(),r.status).any { it.contains(filter,true) }
+                }.sortedBy { ledger.choice(it)!=null }
+                fun page(start:Int){
+                    for(r in visible.drop(start).take(40)){
+                        val old=ledger.choice(r)
+                        action(r.name+" · "+r.amount,false){
+                            val id=r.id ?: return@action text("Refresh once to enable edits.").let{}
+                            header(r.name);text(r.amount+" · "+r.at+" · "+r.status)
+                            val category=input("Category or Income",old?.category.orEmpty())
+                            val note=input("Note",old?.note.orEmpty())
+                            val split=input("Second category (optional)",old?.split.orEmpty())
+                            val part=input("Amount for second category",old?.portion?.toPlainString().orEmpty())
+                            val exclude=CheckBox(this).apply { setText("Transfer or excluded");isChecked=old?.excluded==true }
+                            pane.addView(exclude)
+                            action("Save decision") save@{
+                                val name=category.text.toString().trim()
+                                val second=split.text.toString().trim()
+                                val amount=part.text.toString().toBigDecimalOrNull()?:zero
+                                if((name.isBlank() && !exclude.isChecked) || (second.isNotBlank() &&
+                                    (amount<=zero || amount>=r.amount.substringBefore(" ").toBigDecimal().abs() || name=="Income"))){
+                                    text("Check category and split amount.");return@save
+                                }
+                                commit { it.edits[id]=Decision(name,note.text.toString(),exclude.isChecked,second,amount) }
+                            }
+                            if(r.name.isNotBlank()){
+                                val count=rows.count { it.name.equals(r.name,true) && it.id !in ledger.edits }
+                                action("Apply category to $count unedited matches and future matches",false){
+                                    val name=category.text.toString().trim()
+                                    if(name.isNotEmpty())commit { it.rules[r.name.lowercase()]=name }
+                                }
+                            }
+                            action("Back",false){redraw()}
+                        }
+                        text(r.at+" · "+r.account+" · "+r.status+" · "+(if(old?.excluded==true)"Excluded" else old?.category?:"Review"),14)
+                    }
+                    if(visible.size>start+40)action("Show more",false){pane.removeViewAt(pane.childCount-1);page(start+40)}
+                }
+                page(0)
+            }
+            "Budget" -> {
+                val prior=ledger.plans["${month.minusMonths(1)} $currency"]
+                val income=input("Expected income",plan?.income?.toPlainString().orEmpty())
+                val goals=input("Goal contributions",plan?.goals?.toPlainString()?:"0")
+                text("One category per line, for example Groceries = 400")
+                fun lines(p:Plan?)=p?.limits?.entries?.joinToString("\n"){"${it.key} = ${it.value}"}.orEmpty()
+                val limits=input("Category = amount",lines(plan),4)
+                if(prior!=null)action("Copy prior month",false){
+                    limits.setText(lines(prior));income.setText(prior.income.toPlainString());goals.setText(prior.goals.toPlainString())
+                }
+                plan?.limits?.forEach{(name,limit)->text("$name · ${limit-(summary.spending[name]?:zero)} of $limit left")}
+                action("Preview budget"){
+                    val next=runCatching{
+                        val data=linkedMapOf<String,java.math.BigDecimal>()
+                        for(line in limits.text.lines().filter{it.isNotBlank()}){
+                            val name=line.substringBefore('=').trim()
+                            val amount=line.substringAfter('=').trim().toBigDecimal()
+                            require('=' in line && name.isNotBlank() && name !in data && amount>=zero)
+                            data[name]=amount
+                        }
+                        Plan(income.text.toString().toBigDecimal(),data,goals.text.toString().toBigDecimal()).also{
+                            require(it.income>=zero && it.goals>=zero)
+                        }
+                    }.getOrNull()
+                    if(next==null)text("Check amounts and duplicate categories.")
+                    else {
+                        val left=next.income-next.goals-next.limits.values.fold(zero,java.math.BigDecimal::add)
+                        header("Review $key");text("Left to assign $left",22,teal,true)
+                        next.limits.forEach{(name,value)->text("$name · $value")}
+                        action("Save budget"){commit{it.plans[key]=next}}
+                        action("Cancel",false){redraw()}
+                    }
+                }
+            }
+            "Accounts" -> {
+                text("Linked net worth",18,ink,true)
+                val net=Dashboard.net(accounts)
+                if(net==null)text("Refresh to check balances and account types. Totals unavailable.")
+                else net.forEach{(unit,total)->text("$total $unit",25,teal,true)}
+                if(balances.isNotEmpty()){
+                    text("Last complete balance each month",15,ink,true)
+                    balances.toSortedMap(reverseOrder()).forEach{(date,units)->
+                        units.forEach{(unit,total)->text("$date   ·   $total $unit",14)}
+                    }
+                }
+                for(a in accounts){text(a.title,15,teal,true);text(a.balance,23,ink,true)}
+                action("Add or manage accounts",false){authenticate(Task.LINK)}
+            }
+        }
+        undoLedger?.let { old->action("Undo last change",false){ proposed=old;authenticate(Task.SAVE) } }
+        if(!status.endsWith("Refreshing…"))action("Refresh",false){authenticate()}
+        action("Lock",false){home()}
     }
 }

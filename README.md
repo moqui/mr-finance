@@ -36,6 +36,10 @@ Stop if the test fails. The test never opens your Plaid vault.
 
 ## Protect your keys
 
+After unlock, the app shows the last complete dashboard for that view while it refreshes.
+Check the saved time before using balances. Disconnecting removes that view’s saved data.
+The dashboard shares the encrypted vault with the account tokens.
+
 The app requests StrongBox first and accepts hardware-backed trusted execution as a fallback.
 Android Keystore holds a non-exportable AES key. It wraps a random data key that encrypts the project credentials and Item tokens with AES-GCM.
 The encrypted file stays in private storage excluded from backups. Unlocking temporarily exposes the data key and credentials in app memory.
