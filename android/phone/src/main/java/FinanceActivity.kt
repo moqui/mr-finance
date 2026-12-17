@@ -49,7 +49,7 @@ class FinanceActivity : ComponentActivity() {
     private var token: ByteArray? = null
     private var prompt: CancellationSignal? = null
     private var legacy = false
-    private enum class Task { CACHED, VIEW, LINK, FINISH, REMOVE, RESET, SAVE }
+    private enum class Task { CACHED, VIEW, LINK, FINISH, REMOVE, RESET, SAVE, HOLDINGS }
     private var task = Task.VIEW
     private var linking = false
     private var updating = false
@@ -180,7 +180,7 @@ class FinanceActivity : ComponentActivity() {
     }
     private fun home(error: String = "") {
         generation++
-        limit=40;merchant=null;balances=emptyMap();currency="USD";ledger=Ledger();proposed=null;undoLedger=null;filter="";reviewOnly=false;tab="Home";month=java.time.YearMonth.now()
+        reportQuery="";reportMonths=6;reportGroup=0;limit=40;merchant=null;balances=emptyMap();currency="USD";ledger=Ledger();proposed=null;undoLedger=null;filter="";reviewOnly=false;tab="Home";month=java.time.YearMonth.now()
         org.moqui.mobile.IssueReport.stopSharing()
         setup = false
         sensitive = false
@@ -195,15 +195,15 @@ class FinanceActivity : ComponentActivity() {
         resultToken = ""
         bank = ""
         val linked = vault.exists()
-        header(if (linked) "Unlock your accounts" else "Connect Mercury with Plaid")
+        header(if (linked) "Unlock your accounts" else "Connect with Plaid")
         if (error.isNotEmpty()) text(error,16,Color.rgb(155,59,35))
-        text(book + "  ·  Mercury",17,teal,true)
+        text(book + "  ·  Plaid",17,teal,true)
         if (linked) {
             action("Unlock saved accounts") { authenticate(Task.CACHED) }
             action("Unlock and refresh",false) { authenticate() }
             action("Plaid settings",false) { settings() }
         } else {
-            text("Use your own Plaid Trial to see balances and 30 days of transactions on this phone.")
+            text("Use your own Plaid Trial to see balances and up to two years of transactions on this phone.")
             action("Enter Plaid keys") { connect() }
             action("Set up my Plaid Trial",false) { guide() }
         }
@@ -418,10 +418,10 @@ class FinanceActivity : ComponentActivity() {
     private fun explain(e: Exception) = when ((e as? PlaidFailure)?.reason) {
         "INVALID_API_KEYS","INVALID_CREDENTIALS" -> "Check your client ID and Production secret in Plaid."
         "MERCURY_UNAVAILABLE" -> "Mercury Transactions is unavailable for this project. Check Trial approval."
-        "WRONG_BANK" -> "Choose Mercury in Plaid."
+        "WRONG_BANK" -> "The selected bank could not be verified."
         "CHECK_CONNECTION" -> "Check your Plaid dashboard for an active connection before trying again."
         "PRODUCT_NOT_READY" -> "Plaid is preparing transactions. Refresh in a few minutes."
-        "ITEM_LOGIN_REQUIRED","PENDING_EXPIRATION","PENDING_DISCONNECT" -> "Tap Manage accounts and sign in to Mercury again."
+        "ITEM_LOGIN_REQUIRED","PENDING_EXPIRATION","PENDING_DISCONNECT" -> "Tap Manage accounts and sign in again."
         "INVALID_FIELD","INVALID_CONFIGURATION","INVALID_ANDROID_PACKAGE_NAME" -> "Check the Android package and publish your Link settings in Plaid."
         "INVALID_ACCESS_TOKEN" -> "Your connection is invalid. Disconnect it in Plaid settings and reconnect."
         "INVALID_PRODUCT","PRODUCTS_NOT_SUPPORTED","ACCESS_NOT_GRANTED" -> "Check production access to Transactions in your Plaid dashboard."
@@ -470,6 +470,22 @@ class FinanceActivity : ComponentActivity() {
                 val connected = api.connected(view)
                 val savedLedger=Ledger.read(session.state,view)
                 when (work) {
+                    Task.HOLDINGS -> {
+                        val copy=checkNotNull(Dashboard.read(session.state,view))
+                        saved=copy
+                        val positions=api.holdings(view)
+                        val next=savedLedger.draft()
+                        next.holdings.entries.removeAll{it.value.account!=null}
+                        next.holdings.putAll(positions)
+                        check(generation==id)
+                        next.save(session.state,view)
+                        session.persist()
+                        show {
+                            ledger=next;undoLedger=null
+                            dashboard(copy.accounts,copy.rows,emptyList(),copy.label()+" · Holdings updated")
+                        }
+                        return@Thread
+                    }
                     Task.SAVE -> {
                         val copy=checkNotNull(Dashboard.read(session.state,view))
                         checkNotNull(edit)
@@ -499,7 +515,7 @@ class FinanceActivity : ComponentActivity() {
                         return@Thread
                     }
                     Task.LINK -> {
-                        val linkToken = api.link(view)
+                        val linkToken = api.link(view,anyBank=true)
                         if (!connected) session.persist()
                         show {
                             updating = connected
@@ -514,7 +530,7 @@ class FinanceActivity : ComponentActivity() {
                     Task.CACHED,Task.VIEW -> if (!connected) {
                         show {
                             header("Connect " + view)
-                            text("Select Mercury. Sign in and choose your accounts. Use each login in only one view.")
+                            text("Select your bank. Sign in and choose your accounts. Use each login in only one view.")
                             action("Add account with Plaid") { authenticate(Task.LINK) }
                             action("Back",false) { home() }
                         }
@@ -556,7 +572,7 @@ class FinanceActivity : ComponentActivity() {
                 }
                 val updated=Ledger.read(session.state,view)
                 val history=Dashboard.read(session.state,view)?.balances.orEmpty()
-                show { balances=history;ledger=updated;dashboard(accounts,rows,warnings) }
+                show { undoLedger=null;balances=history;ledger=updated;dashboard(accounts,rows,warnings) }
             } catch (e: Exception) {
                 if(work==Task.SAVE) org.moqui.mobile.IssueReport.trace("D02")
                 val message = if(work==Task.SAVE)"Could not confirm your local change. Unlock and verify it." else explain(e)
@@ -576,13 +592,16 @@ class FinanceActivity : ComponentActivity() {
     private var month=java.time.YearMonth.now()
     private var currency="USD"
     private var tab="Home"
+    private var reportMonths=6
+    private var reportQuery=""
+    private var reportGroup=0
     private var filter=""
     private var reviewOnly=false
     private var undoLedger:Ledger?=null
     private var proposed:Ledger?=null
     private fun commit(change:(Ledger)->Unit) {
         if(busy.get()) { text("Refresh is still running. Try again shortly."); return }
-        val next=ledger.copy(edits=ledger.edits.toMutableMap(),plans=ledger.plans.toMutableMap(),rules=ledger.rules.toMutableMap())
+        val next=ledger.draft()
         change(next)
         proposed=next
         org.moqui.mobile.IssueReport.trace("I00")
@@ -704,6 +723,248 @@ class FinanceActivity : ComponentActivity() {
             }
         },-1,dp(108))
     }
+    private fun numberInput(title:String,initial:BigDecimal?=null):EditText{
+        label(pane,"$title · $currency",14,gray)
+        return input(title,initial?.toPlainString().orEmpty()).apply{
+            inputType=InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+    }
+    private fun EditText.amount():BigDecimal{
+        val value=text.toString().trim()
+        require(value.matches(Regex("[0-9]{1,15}([.][0-9]{1,8})?")))
+        return value.toBigDecimal()
+    }
+    private fun selector(names:List<String>,selected:Int=0)=Spinner(this).apply{
+        adapter=ArrayAdapter(this@FinanceActivity,android.R.layout.simple_spinner_dropdown_item,names)
+        isSaveEnabled=false
+        setSelection(selected.coerceAtLeast(0))
+        pane.addView(this,-1,dp(52))
+    }
+    private fun <T> validate(read:()->T,save:(T)->Unit){
+        val item=runCatching(read).getOrElse{
+            Toast.makeText(this,"Check the name, amounts and date.",Toast.LENGTH_LONG).show()
+            return
+        }
+        save(item)
+    }
+    private fun goals(accounts:List<Account>,redraw:()->Unit){
+        val now=java.time.YearMonth.now()
+        val list=ledger.goals.filterValues{it.currency==currency}
+        val available=accounts.filter{it.balance.endsWith(" $currency") && it.type in listOf("depository","loan","credit","investment","brokerage")}
+        fun edit(id:String=java.util.UUID.randomUUID().toString(),old:Goal?=null){
+            header(old?.name?:"New goal")
+            val name=input("Goal name",old?.name.orEmpty())
+            val choices=available.filter{a->list.none{it.key!=id && it.value.account==a.id}}
+            label(pane,"Track savings or pay down a debt",14,gray)
+            val source=selector(listOf("Enter progress manually")+choices.map{it.title},choices.indexOfFirst{it.id==old?.account}+1)
+            val target=numberInput("Target",old?.target)
+            val saved=numberInput("Already saved",old?.saved?:BigDecimal.ZERO)
+            val due=input("Target month (YYYY-MM)",old?.due?:now.plusMonths(12).toString())
+            source.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
+                override fun onNothingSelected(parent:AdapterView<*>){}
+                override fun onItemSelected(parent:AdapterView<*>,view:View?,position:Int,rowId:Long){
+                    saved.isEnabled=position==0
+                    val debt=choices.getOrNull(position-1)?.type in listOf("credit","loan")
+                    target.hint=if(debt)"Starting debt" else "Target"
+                }
+            }
+            text("Linked goals use the full account balance. For a loan or credit card, enter the starting debt. No money moves.",14)
+            action("Save goal"){
+                validate({
+                    val account=choices.getOrNull(source.selectedItemPosition-1)
+                    val goal=Goal(name.text.toString().trim(),currency,target.amount(),if(account==null)saved.amount() else BigDecimal.ZERO,
+                        java.time.YearMonth.parse(due.text.toString().trim()).toString(),account?.id,account?.type in listOf("credit","loan"))
+                    require(goal.name.isNotEmpty() && goal.target.signum()>0)
+                    goal
+                }){goal->commit{it.goals[id]=goal}}
+            }
+            if(old!=null)action("Remove goal",false){commit{it.goals.remove(id)}}
+            action("Cancel",false,redraw)
+        }
+        if(list.isEmpty())label(box(card=true),"Set a savings target or track a debt payoff.",17,ink,true)
+        for((id,g) in list){
+            val card=box(card=true)
+            line(card,g.name,g.due,teal){edit(id,g)}
+            val current=g.progress(accounts)
+            if(current==null){label(card,"Linked balance unavailable",14,gray);continue}
+            label(card,money(current)+" of "+money(g.target),20,ink,true)
+            track(card,current,g.target)
+            label(card,when{
+                current>=g.target->"Goal reached"
+                java.time.YearMonth.parse(g.due)<now->"Past target month · "+money(g.target-current)+" left"
+                else->money(g.monthly(current,now))+" per month"
+            },14,teal)
+            label(card,accounts.find{it.id==g.account}?.title?:"Manual progress",13,gray)
+        }
+        action("Add goal"){edit()}
+    }
+
+    private fun manualAssets(redraw:()->Unit){
+        val now=java.time.YearMonth.now()
+        fun edit(id:String=java.util.UUID.randomUUID().toString(),old:ManualAsset?=null){
+            header("Property, cash or debt")
+            val name=input("Name",old?.name.orEmpty())
+            val amount=numberInput("Current value",old?.at(now)?.abs())
+            val debt=CheckBox(this).apply{setText("Debt or liability");isChecked=old?.debt==true;isEnabled=old==null}
+            pane.addView(debt)
+            text("Only add assets and debts missing from linked accounts. This updates the current month.",14)
+            action("Save balance"){
+                validate({
+                    val title=name.text.toString().trim()
+                    require(title.isNotBlank())
+                    ManualAsset(title,currency,debt.isChecked,old?.values.orEmpty()+(now.toString() to amount.amount()))
+                }){item->commit{it.assets[id]=item}}
+            }
+            if(old!=null)action("Remove from all months",false){commit{it.assets.remove(id)}}
+            action("Cancel",false,redraw)
+        }
+        val saved=ledger.assets.filterValues{it.currency==currency}
+        if(saved.isNotEmpty()){
+            val card=box(card=true)
+            label(card,"Manual balances",17,ink,true)
+            for((id,item) in saved)line(card,item.name,item.at(now)?.let(::money)?:"Unavailable"){edit(id,item)}
+        }
+        action("Add asset or debt",false){edit()}
+    }
+
+    private fun investments(accounts:List<Account>,redraw:()->Unit){
+        val list=ledger.holdings.filterValues{it.currency==currency}
+        val card=box(card=true)
+        val total=list.values.sumOf{it.value}
+        label(card,"Tracked holdings · $currency",15,gray)
+        label(card,money(total),28,ink,true)
+        if(list.isNotEmpty() && list.values.all{it.cost!=null}){
+            val gain=total-list.values.sumOf{it.cost!!}
+            line(card,"Unrealized gain",money(gain),if(gain.signum()<0)coral else teal)
+        }
+        label(card,"Net worth uses account balances only. Holdings show the breakdown separately.",13,gray)
+        fun edit(id:String=java.util.UUID.randomUUID().toString(),old:Position?=null){
+            header("Manual holding")
+            val name=input("Symbol or name",old?.name.orEmpty())
+            val quantity=input("Units",old?.units?.toPlainString().orEmpty())
+            val price=numberInput("Price per unit",old?.let{it.value.divide(it.units,8,java.math.RoundingMode.HALF_UP).stripTrailingZeros()})
+            val basis=numberInput("Total cost (optional)",old?.cost)
+            action("Save holding"){
+                validate({
+                    val units=quantity.amount()
+                    val symbol=name.text.toString().trim()
+                    require(units.signum()>0 && symbol.isNotEmpty())
+                    Position(symbol,currency,units,units*price.amount(),if(basis.text.isBlank())null else basis.amount(),null,java.time.LocalDate.now().toString())
+                }){p->commit{it.holdings[id]=p}}
+            }
+            if(old!=null)action("Remove holding",false){commit{it.holdings.remove(id)}}
+            action("Cancel",false,redraw)
+        }
+        for((id,p) in list.entries.sortedByDescending{it.value.value}){
+            val row=box(card=true)
+            val modify:(()->Unit)?=if(p.account==null)({edit(id,p)}) else null
+            line(row,p.name,money(p.value),ink,modify)
+            if(total.signum()>0 && list.values.all{it.value.signum()>=0}){
+                track(row,p.value,total)
+                label(row,p.value.multiply(100.toBigDecimal()).divide(total,1,java.math.RoundingMode.HALF_UP).toPlainString()+"% of portfolio",13,gray)
+            }
+            label(row,"${p.units} units · ${p.date}",13,gray)
+            label(row,if(p.account==null)"Manual" else accounts.find{it.id==p.account}?.title?:"Linked holding",13,gray)
+            p.cost?.let{line(row,"Gain / loss",money(p.value-it),if(p.value<it)coral else teal)}
+        }
+        action("Add holding",false){edit()}
+        action("Sync holdings with Plaid",false){
+            header("Sync investments")
+            text("Requires Investments access for this connection. Your Plaid project may incur charges. Sync replaces linked holdings and keeps manual entries.")
+            action("Sync now"){authenticate(Task.HOLDINGS)}
+            action("Cancel",false,redraw)
+        }
+    }
+
+    private fun calendar(rows:List<Entry>,redraw:()->Unit){
+        val bills=ledger.bills.filterValues{it.currency==currency}
+        val periods=linkedMapOf(0 to "Monthly",7 to "Weekly",14 to "Every two weeks",365 to "Yearly")
+        fun edit(id:String=java.util.UUID.randomUUID().toString(),old:Bill?=null){
+            header("Recurring payment")
+            val name=input("Merchant",old?.name.orEmpty())
+            val amount=numberInput("Payment",old?.amount)
+            val date=input("First due date (YYYY-MM-DD)",old?.first?:month.atDay(1).toString())
+            val frequency=selector(periods.values.toList(),periods.keys.indexOf(old?.interval?:0))
+            action("Save payment"){
+                validate({
+                    val item=Bill(name.text.toString().trim(),currency,amount.amount(),java.time.LocalDate.parse(date.text.toString().trim()).toString(),
+                        periods.keys.elementAt(frequency.selectedItemPosition))
+                    require(item.name.isNotEmpty() && item.amount.signum()>0)
+                    item
+                }){bill->commit{it.bills[id]=bill}}
+            }
+            if(id in bills)action("Remove payment",false){commit{it.bills.remove(id)}}
+            action("Cancel",false,redraw)
+        }
+        val dates=bills.flatMap{(id,bill)->bill.dates(month).map{it to id}}.sortedBy{it.first}
+        val card=box(card=true)
+        label(card,"Scheduled payments",15,gray)
+        label(card,money(dates.sumOf{bills.getValue(it.second).amount}),26,ink,true)
+        label(card,"Forecast only. Posted transactions determine spending.",13,gray)
+        for((date,items) in dates.groupBy{it.first}){
+            val day=box(card=true)
+            label(day,date.format(java.time.format.DateTimeFormatter.ofPattern("EEE, MMM d")),14,gray)
+            for((_,id) in items){
+                val b=bills.getValue(id)
+                line(day,b.name,money(b.amount),ink){edit(id,b)}
+            }
+        }
+        action("Add recurring payment"){edit()}
+        val candidates=rows.filter{it.status=="Posted" && it.amount.endsWith(" $currency") && it.amount.startsWith("-") &&
+            ledger.choice(it)?.excluded!=true && it.name.isNotBlank()}.groupBy{it.name}
+        val suggestions=candidates.filter{(name,items)->items.map{it.at.take(7)}.distinct().size>=3 &&
+            bills.values.none{it.name.equals(name,true)}}
+        if(suggestions.isNotEmpty()){
+            val possible=box(card=true)
+            label(possible,"Review possible subscriptions",16,ink,true)
+            label(possible,"Confirm the schedule before adding a forecast.",13,gray)
+            for((name,items) in suggestions.entries.take(limit)){
+                val recent=items.maxBy{it.at}
+                val amount=recent.amount.substringBefore(" ").toBigDecimalOrNull()?.abs()?:continue
+                line(possible,name,money(amount),teal){edit(old=Bill(name,currency,amount,recent.at,0))}
+            }
+        }
+    }
+
+    private fun reports(rows:List<Entry>,redraw:()->Unit){
+        val spans=listOf(1,3,6,12,24)
+        val options=box(row=true)
+        for(n in spans){
+            val option=label(options,"${n}M",14,if(reportMonths==n)teal else gray,true,true)
+            option.gravity=Gravity.CENTER
+            option.isSelected=reportMonths==n
+            tap(option){reportMonths=n;redraw()}
+        }
+        val query=input("Merchant, category, note or account",reportQuery)
+        action("Apply filter",false){reportQuery=query.text.toString().trim();redraw()}
+        val from=month.minusMonths(reportMonths-1L)
+        val report=ledger.report(rows,from,month,currency,reportQuery)
+        val totals=report.totals
+        val card=box(card=true)
+        label(card,"$from – $month · Posted",14,gray)
+        label(card,money(totals.income-totals.spent),26,ink,true)
+        if(reportMonths>1)chart(card,report.trend.map{it.second},true)
+        line(card,"Income",money(totals.income),teal)
+        line(card,"Spending",money(totals.spent))
+        if(totals.income.signum()>0)line(card,"Savings rate",((totals.income-totals.spent)*100.toBigDecimal()).divide(totals.income,1,java.math.RoundingMode.HALF_UP).toPlainString()+"%")
+        label(card,"Only saved transactions count. Missing months can appear empty. Filters match whole transactions, including splits.",13,gray)
+        val groups=listOf("Category" to totals.spending,"Merchant" to report.byMerchant,"Account" to report.byAccount)
+        val tabs=box(row=true)
+        groups.forEachIndexed{i,pair->
+            val item=label(tabs,pair.first,14,if(reportGroup==i)teal else gray,true,true)
+            item.gravity=Gravity.CENTER
+            tap(item){reportGroup=i;redraw()}
+        }
+        val details=box(card=true)
+        val entries=groups[reportGroup].second.entries.sortedByDescending{it.value}
+        if(entries.isEmpty())label(details,"No spending in this selection",14,gray)
+        entries.take(limit).forEach{(name,value)->
+            line(details,name,money(value))
+            if(totals.spent.signum()>0)track(details,value,totals.spent)
+        }
+        if(entries.size>limit)action("Show more",false){limit+=40;redraw()}
+    }
+
     private fun dashboard(accounts:List<Account>,rows:List<Entry>,missing:List<String>,status:String=""){
         armLock();page++
         pane.removeAllViews();scroll.scrollTo(0,0)
@@ -716,7 +977,7 @@ class FinanceActivity : ComponentActivity() {
         top.addView(org.moqui.mobile.IssueReport.menu(this).apply{setTextColor(ink)},dp(48),dp(48))
         if(status.isNotEmpty())label(pane,status,12,gray)
         missing.forEach{label(pane,it,14,coral)}
-        val currencies=(rows.map{it.amount}+accounts.map{it.balance}).map{it.substringAfter(" ","")}.filter{it.isNotBlank()}.distinct()
+        val currencies=(rows.map{it.amount}+accounts.map{it.balance}).map{it.substringAfter(" ","")}.filter{it.isNotBlank()}.plus(ledger.holdings.values.map{it.currency}+ledger.goals.values.map{it.currency}+ledger.bills.values.map{it.currency}+ledger.assets.values.map{it.currency}).distinct()
         if(currencies.isNotEmpty() && currency !in currencies)currency=currencies.first()
         val subset=rows.filter{it.at.startsWith("$month-") && it.amount.endsWith(" $currency")}
         val summary=ledger.calculate(rows,month,currency)
@@ -735,7 +996,7 @@ class FinanceActivity : ComponentActivity() {
                 tap(this){change();limit=40;redraw()}
             }
         }
-        val dated=tab!="Accounts" && merchant==null
+        val dated=tab !in listOf("Accounts","Investments","Goals") && merchant==null
         if(dated)step("‹","Previous month"){month=month.minusMonths(1)}
         label(dates,if(dated)period else if(merchant!=null)"All months" else "Current balances",16,ink,true,true).apply{
             gravity=Gravity.CENTER
@@ -745,23 +1006,49 @@ class FinanceActivity : ComponentActivity() {
             gravity=Gravity.CENTER;tap(this){currency=currencies[(currencies.indexOf(currency)+1)%currencies.size];redraw()}
         }
         if(dated)step("›","Next month"){month=month.plusMonths(1)}
+        fun visit(destination:String){
+            tab=destination;limit=40;filter="";merchant=null;reviewOnly=false;redraw()
+        }
+        when(tab){
+            "Goals"->goals(accounts,::redraw)
+            "Investments"->investments(accounts,::redraw)
+            "Recurring"->calendar(rows,::redraw)
+            "Reports"->reports(rows,::redraw)
+        }
         if(tab=="Home" || tab=="Accounts"){
-            val net=Dashboard.net(accounts)?.get(currency)?.toBigDecimalOrNull()
+            val hasManual=ledger.assets.values.any{it.currency==currency}
+            val linked=Dashboard.net(accounts)
+            val net=linked?.let{values->
+                (values[currency]?.toBigDecimalOrNull()?:if(hasManual)zero else null)?.plus(ledger.adjustment(currency,java.time.YearMonth.now()))
+            }
             val worth=box(card=true)
-            line(worth,"Net worth","Linked · $currency",gray){tab="Accounts";redraw()}
+            line(worth,"Net worth",if(hasManual)"Combined · $currency" else "Linked · $currency",gray){tab="Accounts";redraw()}
             label(worth,net?.let(::money)?:"Unavailable",29,ink,true)
-            val series=balances.toSortedMap().mapNotNull{(m,v)->v[currency]?.toBigDecimalOrNull()?.let{m to it}}.takeLast(12)
+            val series=balances.toSortedMap().mapNotNull{(m,v)->v[currency]?.toBigDecimalOrNull()?.let{m to it+ledger.adjustment(currency,java.time.YearMonth.parse(m))}}.takeLast(12)
             if(series.size>=2){
                 val change=series.last().second-series.first().second
                 label(worth,"${money(change)}   ·   ${series.first().first} – ${series.last().first}",13,if(change.signum()<0)coral else teal)
                 chart(worth,series.map{it.second})
             }else label(worth,"Monthly history starts with two saved balances.",13,gray)
+            if(tab=="Home"){
+                val shortcuts=box(card=true)
+                for(names in listOf(listOf("Goals","Investments"),listOf("Reports","Recurring"))){
+                    val row=box(shortcuts,true)
+                    names.forEach{name->
+                        val item=label(row,name,15,teal,true,true)
+                        item.gravity=Gravity.CENTER
+                        tap(item){visit(name)}
+                    }
+                }
+            }
             if(tab=="Accounts"){
+                line(box(card=true),"Investments","Portfolio",teal){visit("Investments")}
                 accounts.filter{it.balance.endsWith(" $currency")}.groupBy{it.type?:"Other"}.forEach{(type,list)->
                     val group=box(card=true)
                     label(group,type.replaceFirstChar{it.uppercase()},17,ink,true)
                     for(a in list)line(group,a.title,a.balance){transactions(a.title)}
                 }
+                manualAssets(::redraw)
                 if(series.isNotEmpty()){
                     val history=box(card=true)
                     label(history,"Monthly balances",17,ink,true)
@@ -793,8 +1080,9 @@ class FinanceActivity : ComponentActivity() {
             label(flow,"Posted only · Pending spend ${money(summary.pending)}",12,gray)
             if(tab=="Home"){
                 val b=box(card=true)
-                line(b,"Budget",if(plan==null)"Create" else "${money(assigned-summary.spent)} left",teal){tab="Budget";redraw()}
-                if(plan!=null)track(b,summary.spent,assigned)
+                val available=assigned+ledger.carry(rows,month,currency).values.sumOf{it}
+                line(b,"Budget",if(plan==null)"Create" else "${money(available-summary.spent)} left",teal){tab="Budget";redraw()}
+                if(plan!=null)track(b,summary.spent,available)
             }else{
                 label(flow,"Unreviewed credits count as income. Categorize refunds to offset spending.",13,gray)
                 val months=box(card=true)
@@ -809,6 +1097,7 @@ class FinanceActivity : ComponentActivity() {
                     track(spending,amount,summary.spent)
                 }
             }
+            if(tab=="Cash flow")line(box(card=true),"Reports","Explore",teal){visit("Reports")}
             val repeat=rows.filter{it.status=="Posted" && it.amount.endsWith(" $currency") && it.amount.startsWith("-") && ledger.choice(it)?.excluded!=true}
                 .groupBy{it.name}.filter{(name,items)->name.isNotBlank() && items.map{it.at.take(7)}.distinct().size>=3}
             if(repeat.isNotEmpty()){
@@ -829,7 +1118,7 @@ class FinanceActivity : ComponentActivity() {
                 val d=ledger.choice(r)
                 (merchant!=null || r.at.startsWith("$month-")) && r.amount.endsWith(" $currency") &&
                 (!reviewOnly || d==null && r.status=="Posted") &&
-                listOf(r.name,r.account,d?.category?:"Uncategorized",d?.split.orEmpty(),r.status).any{it.contains(filter,true)}
+                listOf(r.name,r.account,d?.category?:"Uncategorized",d?.split.orEmpty(),d?.note.orEmpty(),r.status).any{it.contains(filter,true)}
             }.sortedByDescending{it.at}
             if(visible.isEmpty())label(box(card=true),"No matching transactions",16,gray)
             visible.take(limit).groupBy{it.at}.forEach{(date,items)->
@@ -891,18 +1180,26 @@ class FinanceActivity : ComponentActivity() {
                 line(summaryBox,"Left to budget",money(left),if(left<zero)coral else teal)
                 line(summaryBox,"Income",money(plan.income))
                 line(summaryBox,"Goals",money(plan.goals))
-                track(summaryBox,summary.spent,assigned)
-                line(summaryBox,"Spent ${money(summary.spent)}","${money(assigned-summary.spent)} left",if(summary.spent>assigned)coral else teal)
+                val carry=ledger.carry(rows,month,currency)
+                val extra=carry.values.sumOf{it}
+                val available=assigned+extra
+                if(plan.rollover)line(summaryBox,"Carried forward",money(extra))
+                track(summaryBox,summary.spent,available)
+                line(summaryBox,"Spent ${money(summary.spent)}","${money(available-summary.spent)} left",if(summary.spent>available)coral else teal)
                 val categories=box(card=true)
                 label(categories,"Category budgets",17,ink,true)
                 (plan.limits.keys+summary.spending.keys).forEach{name->
-                    val cap=plan.limits[name]?:zero
+                    val cap=(plan.limits[name]?:zero)+(carry[name]?:zero)
                     val used=summary.spending[name]?:zero
                     line(categories,name,"${money(cap-used)} left",if(used>cap)coral else teal){transactions(name)}
                     track(categories,used,cap)
                     label(categories,"${money(used)} spent of ${money(cap)}",12,gray)
                 }
             }else label(summaryBox,"Plan your income, goals and spending for $period.",17,ink,true)
+            val target=ledger.goals.values.filter{it.currency==currency}.sumOf{g->
+                g.progress(accounts)?.let{g.monthly(it,java.time.YearMonth.now())}?:zero
+            }
+            line(box(card=true),"Goals","Suggested "+money(target),teal){visit("Goals")}
             fun editBudget(source:Plan?){
                 header("Budget · $period")
                 fun numeric(v:EditText):EditText{
@@ -912,7 +1209,12 @@ class FinanceActivity : ComponentActivity() {
                 label(pane,"Expected income · $currency",14,gray)
                 val income=numeric(input("Income",source?.income?.toPlainString()?:summary.income.toPlainString()))
                 label(pane,"Goal contributions",14,gray)
-                val goals=numeric(input("Goals",source?.goals?.toPlainString()?:"0"))
+                val goals=numeric(input("Goals",source?.goals?.toPlainString()?:target.toPlainString()))
+                val rollover=CheckBox(this).apply{
+                    setText("Carry remaining category balances and overspending from the previous month")
+                    isChecked=source?.rollover==true
+                }
+                pane.addView(rollover)
                 val fields=box(card=true)
                 line(fields,"Category","Limit")
                 val entries=mutableListOf<Pair<EditText,EditText>>()
@@ -946,7 +1248,7 @@ class FinanceActivity : ComponentActivity() {
                             require(n>=zero && name.isNotEmpty() && limits.keys.none{it.equals(name,true)})
                             limits[name]=n
                         }
-                        Plan(income.text.toString().toBigDecimal(),limits,goals.text.toString().toBigDecimal()).also{require(it.income>=zero && it.goals>=zero)}
+                        Plan(income.text.toString().toBigDecimal(),limits,goals.text.toString().toBigDecimal(),rollover.isChecked).also{require(it.income>=zero && it.goals>=zero)}
                     }.getOrNull()
                     if(next==null)Toast.makeText(this,"Check amounts and duplicate categories.",Toast.LENGTH_LONG).show()
                     else{
@@ -954,6 +1256,7 @@ class FinanceActivity : ComponentActivity() {
                         val preview=box(card=true)
                         line(preview,"Income",money(next.income))
                         line(preview,"Goals",money(next.goals))
+                        if(next.rollover)label(preview,"Category rollover enabled",14,teal)
                         next.limits.forEach{(name,value)->line(preview,name,money(value))}
                         val left=next.income-next.goals-next.limits.values.fold(zero,BigDecimal::add)
                         line(preview,"Left to budget",money(left),if(left<zero)coral else teal)

@@ -58,8 +58,11 @@ internal class Plaid(private val state: JsonObject, private val active: () -> Bo
     }
     private fun token(book: String) = state.get(book).asString
     fun connected(book: String) = state.has(book)
-    fun link(book: String): String {
-        if (!connected(book)) {
+    fun link(book: String, anyBank:Boolean=false): String {
+        if(!connected(book) && anyBank){
+            state.addProperty("select:$book",true)
+        } else if (!connected(book)) {
+            state.remove("select:$book")
             val choices = call("institutions/search") {
                 addProperty("query","Mercury")
                 add("products",JsonArray().apply { add("transactions") })
@@ -82,19 +85,20 @@ internal class Plaid(private val state: JsonObject, private val active: () -> Bo
                 add("update",JsonObject().apply { addProperty("account_selection_enabled",true) })
             } else {
                 add("products",JsonArray().apply { add("transactions") })
-                add("transactions",JsonObject().apply { addProperty("days_requested",30) })
+                add("transactions",JsonObject().apply { addProperty("days_requested",730) })
             }
         }.get("link_token").asString
     }
 
     fun exchange(book: String, publicToken: String, institution: String, save: () -> Unit) {
         check(!connected(book))
-        val choices = state.getAsJsonArray("institutions").map { it.asString }
-        if (institution !in choices) throw PlaidFailure("WRONG_BANK")
+        val choices = state.getAsJsonArray("institutions")?.map { it.asString }.orEmpty()
+        if (institution.isBlank() || (state.get("select:$book")?.asBoolean!=true && institution !in choices)) throw PlaidFailure("WRONG_BANK")
         val access = call("item/public_token/exchange") { addProperty("public_token",publicToken) }.get("access_token").asString
         try {
             val item = call("item/get") { addProperty("access_token",access) }.getAsJsonObject("item")
             if (item.field("institution_id") != institution) throw PlaidFailure("WRONG_BANK")
+            state.remove("select:$book")
             state.addProperty(book,access)
             save()
         } catch (e: Exception) {
@@ -111,6 +115,28 @@ internal class Plaid(private val state: JsonObject, private val active: () -> Bo
         state.remove(book)
         Dashboard.clear(state,book)
         for(prefix in listOf("ledger","removed","cursor"))state.remove("$prefix:$book")
+    }
+
+    fun holdings(book:String):Map<String,Position>{
+        val result=call("investments/holdings/get"){addProperty("access_token",token(book))}
+        val securities=result.getAsJsonArray("securities").associate{v->
+            val s=v.asJsonObject
+            s["security_id"].asString to s.field("ticker_symbol").ifBlank{s.field("name")}
+        }
+        val positions=linkedMapOf<String,Position>()
+        for(v in result.getAsJsonArray("holdings")){
+            val h=v.asJsonObject
+            val account=h["account_id"].asString
+            val security=h["security_id"].asString
+            val key="linked:$account:$security"
+            check(key !in positions)
+            val currency=h.field("iso_currency_code").ifBlank{h.field("unofficial_currency_code")}
+            check(currency.isNotBlank())
+            positions[key]=Position(securities[security]?.takeIf{it.isNotBlank()}?:"Other security",currency,
+                h["quantity"].asBigDecimal,h["institution_value"].asBigDecimal,
+                h.field("cost_basis").toBigDecimalOrNull(),account,h.field("institution_price_as_of").ifBlank{"Date unknown"})
+        }
+        return positions
     }
 
     fun accounts(book: String) = call("accounts/get") {
