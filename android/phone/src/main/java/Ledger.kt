@@ -7,9 +7,16 @@ import java.time.YearMonth
 
 internal data class Decision(val category:String, val note:String="", val excluded:Boolean=false,
     val split:String="", val portion:BigDecimal=BigDecimal.ZERO)
-internal data class Plan(val income:BigDecimal, val limits:Map<String,BigDecimal>, val goals:BigDecimal)
+internal data class Plan(val income:BigDecimal, val limits:Map<String,BigDecimal>, val goals:BigDecimal,val rollover:Boolean=false)
 internal data class Ledger(val edits:MutableMap<String,Decision> = mutableMapOf(),
-    val plans:MutableMap<String,Plan> = mutableMapOf(), val rules:MutableMap<String,String> = mutableMapOf()) {
+    val plans:MutableMap<String,Plan> = mutableMapOf(), val rules:MutableMap<String,String> = mutableMapOf(),
+    val dismissed:MutableSet<String> = mutableSetOf(),
+    val goals:MutableMap<String,Goal> = mutableMapOf(),
+    val holdings:MutableMap<String,Position> = mutableMapOf(),
+    val assets:MutableMap<String,ManualAsset> = mutableMapOf(),
+    val bills:MutableMap<String,Bill> = mutableMapOf()) {
+    fun draft()=copy(dismissed=dismissed.toMutableSet(),edits=edits.toMutableMap(),plans=plans.toMutableMap(),rules=rules.toMutableMap(),
+        assets=assets.toMutableMap(),goals=goals.toMutableMap(),holdings=holdings.toMutableMap(),bills=bills.toMutableMap())
     companion object {
         private val gson=Gson()
         fun read(state:JsonObject,book:String) = state.get("ledger:$book")?.let { gson.fromJson(it,Ledger::class.java) } ?: Ledger()
@@ -18,7 +25,7 @@ internal data class Ledger(val edits:MutableMap<String,Decision> = mutableMapOf(
         require(state.has(book))
         state.add("ledger:$book",gson.toJsonTree(this))
     }
-    fun choice(e:Entry) = edits[e.id] ?: rules[e.name.lowercase()]?.let { Decision(it) }
+    fun choice(e:Entry) = edits[e.id] ?: rules[e.name.lowercase()]?.let { Decision(it) } ?: e.suggested?.let{Decision(it)}
     fun calculate(rows:List<Entry>, month:YearMonth, currency:String): Summary {
         val result=Summary()
         for (row in rows) {

@@ -1,6 +1,6 @@
 # Mr. Finance
 
-Connect Mercury with Plaid Link on Android. View balances and the last 30 days of transactions.
+Connect a supported US institution with Plaid Link on Android. New links request up to 730 days of history.
 Use your own Plaid project, a screen lock and hardware-backed Android Keystore. No computer or MR Moqui login is required.
 
 **Personal-use preview.** [Plaid advises against creating Link tokens on mobile](https://plaid.com/docs/link/android/).
@@ -8,18 +8,46 @@ This phone-only build makes that call directly. A compromised phone or malicious
 Never enter shared, employer or customer credentials. Use a dedicated personal project only if you accept this risk.
 The banking tests use simulated responses. Verify authenticated unlock on your device before entering real keys.
 
-## Connect Mercury
+## Connect an institution
 
 1. Tap **Set up my Plaid Trial**. [Sign up](https://dashboard.plaid.com/signup) and [apply for Trial](https://dashboard.plaid.com/trial-plan) with Transactions. Wait for production access.
 2. In [API settings](https://dashboard.plaid.com/developers/api), add `org.moqui.mrfinance` under **Allowed Android package names**. Save.
 3. Open the default [Link customization](https://dashboard.plaid.com/link). Choose your Data Transparency use case. Enable multiple accounts in Account Select. Publish.
 4. Tap **Enter Plaid keys**. Copy your client ID and Production secret from [Build → Keys](https://dashboard.plaid.com/developers/keys). Paste each into its field. Clear clipboard history.
-5. Tap **Save and open Plaid**. Unlock the phone. Choose Mercury and authorize your accounts in Link. Unlock again to finish.
+5. Tap **Save and open Plaid**. Unlock the phone. Choose your institution and authorize your accounts in Link. Unlock again to finish.
 6. Tap **Refresh** if Plaid is preparing your history. Use **Add or manage accounts** to change account selection.
 
-Choose **Switch to Company** before linking a business login. Use one Mercury login per view.
+Choose **Switch to Company** before linking a business login. Use each institution login only once.
 Both views share one project and phone unlock. Linking the same login twice can consume an extra Trial slot.
 Use **Plaid settings → Disconnect** for each view before deleting saved keys. Deleting local data cannot revoke a Plaid connection.
+
+## Combine institutions
+
+1. Open **Accounts** and tap **Add another bank**.
+2. Enter a unique nickname. Continue to Plaid and select a different login.
+3. Open **Connections** on the Accounts tab to change account selection or sign in again.
+
+Each connection keeps its own sync position. An unavailable institution retains its last saved data.
+Check the warning and timestamp before using combined totals. Refresh after unlock to update balances.
+Disconnect additional banks before the primary bank. Disconnecting an additional bank removes its transactions and linked goals.
+Historical net worth snapshots remain. Linking the same login twice can duplicate balances.
+
+Open **Review** on the dashboard to check possible duplicates and transfers. The app excludes entries only after confirmation.
+High-confidence categories appear automatically. Saved merchant rules and individual corrections take priority.
+
+## Plan and review your finances
+
+Open the dashboard after unlocking saved accounts. Each view keeps its own encrypted records.
+Disconnecting a view deletes its manual records and saved history too.
+
+- **Goals** tracks savings and debt. Enter progress or select a dedicated account. These goals do not transfer money.
+- **Investments** shows holdings and cost basis when available. Manual holdings need price updates.
+  Sync requires Plaid Investments access and may incur charges. An ordinary refresh does not request holdings.
+  Net worth uses balances. Do not add a linked balance again as a manual asset.
+- **Accounts** includes manual assets and debts. Update their values each month. The last value carries forward.
+- **Recurring** forecasts payments. Check suggested schedules before saving. Forecasts do not create transactions.
+- **Reports** filters saved posted transactions for one to 24 months. Missing data can leave months empty.
+- **Budget** can carry positive and negative category balances across consecutive months with matching categories.
 
 ## Test your phone first
 

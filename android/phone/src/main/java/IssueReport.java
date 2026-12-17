@@ -497,7 +497,11 @@ public final class IssueReport {
                     if (buffer.size()+n > 2048) return false;
                     buffer.write(block,0,n);
                 }
-                JSONObject receipt = new JSONObject(buffer.toString("UTF-8"));
+                String text = buffer.toString("UTF-8");
+                if (text.indexOf(0) >= 0) return false;
+                org.json.JSONTokener reader = new org.json.JSONTokener(text);
+                JSONObject receipt = new JSONObject(reader);
+                if (reader.nextClean() != 0) return false;
                 return Boolean.TRUE.equals(receipt.opt("accepted")) && id.equals(receipt.opt("operationId"));
             }
         } catch (Exception unavailable) { return false; }
