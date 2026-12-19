@@ -51,7 +51,7 @@ class Phone {
     /** Waits until the thread ends or waits in a FakePlaid hold. Both wake its monitor: no timeout. */
     private fun awaitEnd(t: Thread) {
         @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-        synchronized(t as Object) { while (t.isAlive && synchronized(FakePlaid.held) { t !in FakePlaid.held }) t.wait() }
+        synchronized(t as Object) { while (t.isAlive && !FakePlaid.isHeld(t)) t.wait() }
     }
 
     private fun workers(): List<Thread> {
@@ -59,7 +59,7 @@ class Phone {
         val all = arrayOfNulls<Thread>(group.activeCount() + 8)
         val n = group.enumerate(all, false)
         return all.take(n).filterNotNull().filter { it !== Thread.currentThread() && it.isAlive && !it.name.startsWith("pool-") &&
-            synchronized(FakePlaid.held) { it !in FakePlaid.held } }
+            !FakePlaid.isHeld(it) }
     }
 
     private fun idleChecks() {

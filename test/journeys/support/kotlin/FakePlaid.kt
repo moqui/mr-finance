@@ -103,8 +103,7 @@ class FakePlaid {
     private val armed = mutableSetOf<String>()
     fun hold(key: String) = synchronized(this) { holds[key] = CountDownLatch(1) to CountDownLatch(1); armed.add(key) }
     fun reached(key: String) = holds.getValue(key).first.count == 0L
-    fun release(key: String) { synchronized(held) { held.remove(holders.remove(key)) }; holds.getValue(key).second.countDown() }
-    private val holders = mutableMapOf<String, Thread>()
+    fun release(key: String) = holds.getValue(key).second.countDown()
     fun paths(): List<String> = synchronized(requests) { requests.map { it.first } }
     fun calls(path: String): List<JsonObject> = synchronized(requests) { requests.filter { it.first == path }.map { it.second } }
 
@@ -122,11 +121,15 @@ class FakePlaid {
         if (key != null) {
             val hold = holds.getValue(key)
             val me = Thread.currentThread()
-            synchronized(held) { held.add(me); holders[key] = me }
-            @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-            synchronized(me as Object) { (me as Object).notifyAll() }
+            // Reached first, then held: Phone.reach never sees a held request that has not reached
             hold.first.countDown()
+            @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+            synchronized(me as Object) {
+                synchronized(held) { held[me] = hold.second }
+                (me as Object).notifyAll()
+            }
             hold.second.await()
+            synchronized(held) { held.remove(me) }
         }
         if (take(down, keys)) throw UncheckedIOException(IOException("Network unreachable"))
         val code = synchronized(this) { keys.firstNotNullOfOrNull { k -> errors[k]?.removeFirstOrNull() } }
@@ -159,8 +162,9 @@ class FakePlaid {
     }
 
     companion object {
-        /** Threads that wait in a hold: Phone.settle does not wait for them. */
-        val held: MutableSet<Thread> = mutableSetOf()
+        /** Threads in a hold, with the latch that releases them. Phone.settle does not wait for a thread that is held. */
+        val held: MutableMap<Thread, CountDownLatch> = mutableMapOf()
+        fun isHeld(t: Thread) = synchronized(held) { (held[t]?.count ?: 0L) > 0L }
         fun json(s: String): JsonObject = JsonParser.parseString(s).asJsonObject
     }
 }
