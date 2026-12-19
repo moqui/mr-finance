@@ -37,12 +37,14 @@ object RecurringPayments {
     }
 
     @JvmStatic fun crc4m() {
+        fake.Clock.set("2028-01-31T12:00") // the phone's date: the month end of the first payment
         val (phone, _) = Books.linked()
         recurring(phone).tap("Add recurring payment")
+        same("2028-01-01", phone.field("First due date (YYYY-MM-DD)").text.toString(), "the default first date")
         phone.type("Merchant", "Rent").type("Payment", "100").type("First due date (YYYY-MM-DD)", "2028-01-31").tap("Save payment").unlock()
         recurring(phone)
-        val months = java.time.temporal.ChronoUnit.MONTHS.between(Books.month, java.time.YearMonth.of(2028, 2)).toInt()
-        repeat(months) { phone.tap("Next month") }
+        phone.see("January 2028", "Mon, Jan 31", "Rent")
+        phone.tap("Next month")
         phone.see("February 2028", "Tue, Feb 29", "Rent")
         phone.tap("Next month")
         phone.see("March 2028", "Fri, Mar 31", "Rent")

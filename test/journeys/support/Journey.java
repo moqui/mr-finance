@@ -15,6 +15,8 @@ import java.util.*;
  *   as after a force-stop, and no vault or key is left from another step.
  * - Each step runs on its own thread, the step's main thread, in its own thread group: the app's worker threads join it.
  * - No sleeps, timed waits, retries or wall clock. A wait ends on an event: a drained queue or a finished thread.
+ * - Each step starts on the fixed date 2026-12-15 12:00 (fake.Clock, in the runner's time zone). The runner rewrites
+ *   the released classes' clock reads to that clock (Clocked.java). A step may set another date before it starts the app.
  * - expectFailure(id, reason, body): a known bug in the release. It passes only while the bug is there.
  * - No network: every https request goes to the step's fake Plaid (fake.PlaidWire), or fails.
  *
@@ -85,6 +87,8 @@ public final class Journey {
                 File device = Files.createTempDirectory("journey-phone").toFile();
                 System.setProperty("journey.device", device.getPath());
                 System.getProperties().remove("journey.plaid");
+                System.setProperty("journey.now", Long.toString(java.time.LocalDateTime.of(2026, 12, 15, 12, 0)
+                    .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()));
                 Throwable[] error = new Throwable[1];
                 try (URLClassLoader loader = new URLClassLoader(path, ClassLoader.getPlatformClassLoader())) {
                     ThreadGroup group = new ThreadGroup("app " + step.id());

@@ -3,11 +3,11 @@ package journeys
 import java.time.YearMonth
 
 /**
- * Test banks of the journeys. [month] is read once per step: the app's month views use the phone's calendar, so the
- * rows are dated in this month and the months before it.
+ * Test banks of the journeys. [month] is the month of the phone's fixed calendar (fake.Clock, 2026-12-15 unless a step
+ * sets another date first), so the rows are dated in this month and the months before it.
  */
 object Books {
-    val month: YearMonth = YearMonth.now()
+    val month: YearMonth = fake.Clock.yearMonth()
     fun day(d: Int, back: Long = 0) = month.minusMonths(back).atDay(d).toString()
 
     /** The primary bank: Checking with 248.00, a bakery charge this month and a transit charge in each of three months. */

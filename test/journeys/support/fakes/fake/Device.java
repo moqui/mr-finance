@@ -14,7 +14,8 @@ public final class Device {
     public final ArrayDeque<Runnable> queue = new ArrayDeque<>();
     public static final class Timer { public final Runnable run; public final long at; Timer(Runnable r, long a) { run = r; at = a; } }
     public final List<Timer> timers = new ArrayList<>();
-    public long clock = 1_000_000L;
+    public static final long START = 1_000_000L;
+    public long clock = START;
     public final List<String> toasts = new ArrayList<>();
     public final List<android.content.Intent> started = new ArrayList<>();
     public final List<String> traces = new ArrayList<>();
@@ -77,5 +78,6 @@ public final class Device {
             drain();
         }
         clock = end;
+        Clock.moved();
     }
 }

@@ -3,7 +3,8 @@
 # No Gradle build, no emulator, no phone, no network and no Plaid keys. The released Kotlin of android/phone is compiled
 # unchanged with the Kotlin compiler against small fakes of the Android, AndroidX and Plaid Link classes it touches
 # (test/journeys/support/fakes). A fake Android Keystore provider holds the vault key, and a fake Plaid API answers
-# every https request (test/journeys/support/kotlin/FakePlaid.kt).
+# every https request (test/journeys/support/kotlin/FakePlaid.kt). Each step runs on a fixed date, time zone and
+# locale: the test build of the released classes reads the journey clock (test/journeys/support/Clocked.java).
 #
 #   test/run-journeys.sh                 journeys and contracts
 #   test/run-journeys.sh --existing      also the older host tests: the JUnit tests of android/phone/src/test that need
@@ -73,11 +74,16 @@ fakes="$work/fakes"
 mkdir -p "$fakes"
 javac -nowarn -encoding UTF-8 -d "$fakes" -cp "$android_jar" $(find "$support/fakes" -name '*.java') "$support/Journey.java" \
     2> >(grep -v '^Note:' >&2)
+clocked="$work/clocked"
+mkdir -p "$clocked"
+javac -nowarn -d "$clocked" -cp "$compiler" "$support/Clocked.java"
 
 # The released code from the sources in $1, into $2.
 build() {
     mkdir -p "$2"
     kotlinc -module-name finance -cp "$fakes:$classpath" -d "$2" "${released[@]/#/$1/java/}"
+    # The phone's fixed calendar: the class files (not the sources) read fake.Clock in place of the system clock.
+    java -cp "$compiler:$clocked" journeys.Clocked "$2"
 }
 build "$src" "$work/release"
 journeys="$work/journeys"
