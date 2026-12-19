@@ -35,6 +35,15 @@ Historical net worth snapshots remain. Linking the same login twice can duplicat
 Open **Review** on the dashboard to check possible duplicates and transfers. The app excludes entries only after confirmation.
 High-confidence categories appear automatically. Saved merchant rules and individual corrections take priority.
 
+## Understand your cash flow
+
+1. On Dashboard, tap income or expenses to see the transactions behind the total.
+2. In Cash flow, open **What changed** to investigate the largest spending changes.
+3. In Reports, select a period and tap a category, account or merchant. Tap **Income sources** to see deposits.
+4. In Transactions, tap **All dates** to search saved history. Tap **Clear all** to return to the selected month.
+
+See the [connected account walkthrough](plan/connected-accounts.md) for examples, calculation rules and remaining differences.
+
 ## Plan and review your finances
 
 Open the dashboard after unlocking saved accounts. Each view keeps its own encrypted records.

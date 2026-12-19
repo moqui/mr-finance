@@ -35,15 +35,20 @@ internal data class Ledger(val edits:MutableMap<String,Decision> = mutableMapOf(
             if (decision?.excluded==true) continue
             if (row.status=="Pending") { result.pending-=value;continue }
             if (decision==null) result.review++
-            if (value.signum()>0 && (decision==null || decision.category=="Income")) { result.income+=value;continue }
-            val category=decision?.category?:"Uncategorized"
-            val part=if (decision!=null && decision.split.isNotBlank() && decision.portion.signum()>0 &&
-                decision.portion<value.abs()) decision.portion*value.signum().toBigDecimal() else BigDecimal.ZERO
-            result.add(category,part-value)
-            if (part.signum()!=0) result.add(decision!!.split,part.negate())
+            if (isIncome(value,decision)) { result.income+=value;continue }
+            allocate(result,value,decision)
         }
         return result
     }
+}
+internal fun isIncome(value:BigDecimal,decision:Decision?) =
+    value.signum()>0 && (decision==null || decision.category=="Income")
+internal fun allocate(result:Summary,value:BigDecimal,decision:Decision?){
+    val category=decision?.category?:"Uncategorized"
+    val part=if (decision!=null && decision.split.isNotBlank() && decision.portion.signum()>0 &&
+        decision.portion<value.abs()) decision.portion*value.signum().toBigDecimal() else BigDecimal.ZERO
+    result.add(category,part-value)
+    if (part.signum()!=0) result.add(decision!!.split,part.negate())
 }
 internal class Summary {
     var income=BigDecimal.ZERO

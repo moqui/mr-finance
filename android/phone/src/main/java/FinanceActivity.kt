@@ -71,7 +71,7 @@ class FinanceActivity : ComponentActivity() {
         }
     }
     private val back = object : androidx.activity.OnBackPressedCallback(false) {
-        override fun handleOnBackPressed() = home()
+        override fun handleOnBackPressed() { detailBack?.invoke() ?: home() }
     }
     private val unlock = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (!legacy) return@registerForActivityResult
@@ -154,6 +154,7 @@ class FinanceActivity : ComponentActivity() {
         pane.addView(button, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(12) })
     }
     private fun header(title: String) {
+        detailBack=null
         page++
         secretInput?.text?.clear()
         secretInput = null
@@ -185,6 +186,7 @@ class FinanceActivity : ComponentActivity() {
     private fun home(error: String = "") {
         generation++
         selectedBank=null;pendingBankName="";banks=emptyList();staleBanks=emptyList()
+        resetDetail();incomeMode=false
         reportQuery="";reportMonths=6;reportGroup=0;limit=40;merchant=null;balances=emptyMap();currency="USD";ledger=Ledger();proposed=null;undoLedger=null;filter="";reviewOnly=false;tab="Home";month=java.time.YearMonth.now()
         org.moqui.mobile.IssueReport.stopSharing()
         setup = false
@@ -608,6 +610,18 @@ class FinanceActivity : ComponentActivity() {
     private var month=java.time.YearMonth.now()
     private var currency="USD"
     private var tab="Home"
+    private var selection:Selection?=null
+    private var returnTab="Home"
+    private var detailBack:(()->Unit)?=null
+    private var allDates=false
+    private var transactionStatus="All"
+    private var incomeMode=false
+    private fun resetDetail(){
+        selection=null
+        detailBack=null
+        allDates=false
+        transactionStatus="All"
+    }
     private var reportMonths=6
     private var reportQuery=""
     private var reportGroup=0
@@ -704,7 +718,7 @@ class FinanceActivity : ComponentActivity() {
                 gravity=Gravity.CENTER;maxLines=1;layoutParams.width=-1
                 setAutoSizeTextTypeUniformWithConfiguration(8,11,1,android.util.TypedValue.COMPLEX_UNIT_SP)
             }
-            tap(cell){tab=name;filter="";merchant=null;limit=40;reviewOnly=false;redraw()}
+            tap(cell){resetDetail();tab=name;filter="";merchant=null;limit=40;reviewOnly=false;redraw()}
             dock.addView(cell,LinearLayout.LayoutParams(0,dp(66),if(i==2)1.35f else 1f))
         }
     }
@@ -943,11 +957,25 @@ class FinanceActivity : ComponentActivity() {
         }
     }
 
-    private fun reports(rows:List<Entry>,redraw:()->Unit){
+    private fun options(names:List<String>,chosen:String,choose:(String)->Unit){
+        val strip=box(row=true)
+        names.forEach{name->
+            val selected=name==chosen
+            val item=label(strip,name,14,if(selected)teal else gray,true,true)
+            item.gravity=Gravity.CENTER
+            item.isSelected=selected
+            if(selected)item.background=android.graphics.drawable.GradientDrawable().apply{
+                cornerRadius=dp(16).toFloat();setColor(Color.rgb(222,241,235))
+            }
+            tap(item){choose(name)}
+        }
+    }
+
+    private fun reports(rows:List<Entry>,redraw:()->Unit,inspect:(Selection)->Unit){
         val spans=listOf(1,3,6,12,24)
-        val options=box(row=true)
+        val periods=box(row=true)
         for(n in spans){
-            val option=label(options,"${n}M",14,if(reportMonths==n)teal else gray,true,true)
+            val option=label(periods,"${n}M",14,if(reportMonths==n)teal else gray,true,true)
             option.gravity=Gravity.CENTER
             option.isSelected=reportMonths==n
             tap(option){reportMonths=n;redraw()}
@@ -955,31 +983,58 @@ class FinanceActivity : ComponentActivity() {
         val query=input("Merchant, category, note or account",reportQuery)
         action("Apply filter",false){reportQuery=query.text.toString().trim();redraw()}
         val from=month.minusMonths(reportMonths-1L)
+        if(reportQuery.isNotBlank())line(box(card=true),"Filter · $reportQuery","Clear",teal){reportQuery="";limit=40;redraw()}
         val report=ledger.report(rows,from,month,currency,reportQuery)
+        val scope=Selection(from,month,FlowKind.SPENDING,query=reportQuery)
         val totals=report.totals
         val card=box(card=true)
-        label(card,"$from – $month · Posted",14,gray)
-        label(card,money(totals.income-totals.spent),26,ink,true)
+        label(card,"Net cash flow · $from – $month",14,gray)
+        val net=label(card,money(totals.income-totals.spent)+"  ›",26,ink,true)
+        tap(net){inspect(scope.copy(kind=FlowKind.NET))}
         if(reportMonths>1)chart(card,report.trend.map{it.second},true)
-        line(card,"Income",money(totals.income),teal)
-        line(card,"Spending",money(totals.spent))
+        line(card,"Income",money(totals.income),teal){inspect(scope.copy(kind=FlowKind.INCOME))}
+        line(card,"Spending",money(totals.spent)){inspect(scope)}
         if(totals.income.signum()>0)line(card,"Savings rate",((totals.income-totals.spent)*100.toBigDecimal()).divide(totals.income,1,java.math.RoundingMode.HALF_UP).toPlainString()+"%")
-        label(card,"Only saved transactions count. Missing months can appear empty. Filters match whole transactions, including splits.",13,gray)
-        val groups=listOf("Category" to totals.spending,"Merchant" to report.byMerchant,"Account" to report.byAccount)
-        val tabs=box(row=true)
-        groups.forEachIndexed{i,pair->
-            val item=label(tabs,pair.first,14,if(reportGroup==i)teal else gray,true,true)
-            item.gravity=Gravity.CENTER
-            tap(item){reportGroup=i;redraw()}
+        label(card,"Saved, posted transactions only. History may be incomplete.",13,gray)
+        if(reportQuery.isNotBlank())label(card,"Search includes all parts of a matching split.",13,gray)
+        options(listOf("Expenses","Income sources"),if(incomeMode)"Income sources" else "Expenses"){
+            incomeMode=it=="Income sources";limit=40;redraw()
         }
+        val names=if(incomeMode)listOf("Merchant","Account") else listOf("Category","Merchant","Account")
+        val selected=listOf("Category","Merchant","Account")[reportGroup].takeIf{it in names} ?: "Merchant"
+        options(names,selected){
+            reportGroup=listOf("Category","Merchant","Account").indexOf(it);limit=40;redraw()
+        }
+        val by=when(selected){"Account"->GroupBy.ACCOUNT;"Merchant"->GroupBy.MERCHANT;else->GroupBy.CATEGORY}
+        val amounts=when{
+            incomeMode->ledger.incomeGroups(rows,currency,scope,by==GroupBy.ACCOUNT)
+            by==GroupBy.ACCOUNT->report.byAccount
+            by==GroupBy.MERCHANT->report.byMerchant
+            else->totals.spending
+        }
+        val total=if(incomeMode)totals.income else totals.spent
         val details=box(card=true)
-        val entries=groups[reportGroup].second.entries.sortedByDescending{it.value}
-        if(entries.isEmpty())label(details,"No spending in this selection",14,gray)
+        val entries=amounts.entries.sortedByDescending{it.value}
+        if(entries.isEmpty())label(details,if(incomeMode)"No income in this selection" else "No spending in this selection",14,gray)
         entries.take(limit).forEach{(name,value)->
-            line(details,name,money(value))
-            if(totals.spent.signum()>0)track(details,value,totals.spent)
+            val share=if(total.signum()>0 && value.signum()>=0)
+                "  ·  "+value.movePointRight(2).divide(total,1,java.math.RoundingMode.HALF_UP)+"%" else ""
+            line(details,name.ifBlank{"Unknown"},money(value)+share){
+                inspect(scope.copy(kind=if(incomeMode)FlowKind.INCOME else FlowKind.SPENDING,group=by,name=name))
+            }
+            if(total.signum()>0)track(details,value,total)
         }
         if(entries.size>limit)action("Show more",false){limit+=40;redraw()}
+        if(reportMonths>1){
+            val monthly=box(card=true)
+            label(monthly,"Net by month",17,ink,true)
+            val format=java.time.format.DateTimeFormatter.ofPattern("MMM yyyy")
+            report.trend.asReversed().forEach{(m,value)->
+                line(monthly,m.format(format),if(m in report.populated)money(value) else "No activity",gray){
+                    inspect(scope.copy(from=m,to=m,kind=FlowKind.NET))
+                }
+            }
+        }
     }
 
     private fun dashboard(accounts:List<Account>,rows:List<Entry>,missing:List<String>,status:String=""){
@@ -987,7 +1042,18 @@ class FinanceActivity : ComponentActivity() {
         pane.removeAllViews();scroll.scrollTo(0,0)
         pane.setPadding(dp(14),dp(6),dp(14),dp(26))
         fun redraw()=dashboard(accounts,rows,missing,status)
+        detailBack=null
         nav(::redraw)
+        val selected=selection
+        fun inspect(scope:Selection){
+            returnTab=tab
+            resetDetail()
+            selection=scope
+            tab="Transactions";merchant=null;filter="";reviewOnly=false;limit=40
+            redraw()
+        }
+        val spendingScope=Selection(month,month,FlowKind.SPENDING)
+        fun categoryScope(name:String)=spendingScope.copy(group=GroupBy.CATEGORY,name=name)
         val top=box(row=true)
         label(top,book,14,teal,true).also{it.gravity=Gravity.CENTER;tap(it){home()}}
         label(top,if(tab=="Home")"Dashboard" else tab,18,ink,true,true).gravity=Gravity.CENTER
@@ -1007,6 +1073,35 @@ class FinanceActivity : ComponentActivity() {
         fun transactions(category:String="",review:Boolean=false,all:String?=null){
             tab="Transactions";filter=category;reviewOnly=review;merchant=all;limit=40;redraw()
         }
+        val editTransaction:(Entry)->Unit=detail@{r->
+            val old=ledger.choice(r)
+            val id=r.id ?: return@detail text("Refresh once to enable edits.").let{}
+            header(r.name);detailBack=::redraw;text(r.amount+" · "+r.at+" · "+r.status)
+            val category=input("Category or Income",old?.category.orEmpty())
+            val note=input("Note",old?.note.orEmpty())
+            val split=input("Second category (optional)",old?.split.orEmpty())
+            val part=input("Amount for second category",old?.portion?.toPlainString().orEmpty())
+            val exclude=CheckBox(this).apply { setText("Transfer or excluded");isChecked=old?.excluded==true }
+            pane.addView(exclude)
+            action("Save decision") save@{
+                val name=category.text.toString().trim()
+                val second=split.text.toString().trim()
+                val amount=part.text.toString().toBigDecimalOrNull()?:zero
+                if((name.isBlank() && !exclude.isChecked) || (second.isNotBlank() &&
+                    (amount<=zero || amount>=r.amount.substringBefore(" ").toBigDecimal().abs() || name=="Income"))){
+                    text("Check category and split amount.");return@save
+                }
+                commit { it.edits[id]=Decision(name,note.text.toString(),exclude.isChecked,second,amount) }
+            }
+            if(r.name.isNotBlank()){
+                val count=rows.count { it.name.equals(r.name,true) && it.id !in ledger.edits }
+                action("Apply category to $count unedited matches and future matches",false){
+                    val name=category.text.toString().trim()
+                    if(name.isNotEmpty())commit { it.rules[r.name.lowercase()]=name }
+                }
+            }
+            action("Back",false){redraw()}
+        }
         val dates=box(row=true)
         fun step(symbol:String,desc:String,change:()->Unit){
             label(dates,symbol,24,teal,true).apply{
@@ -1014,9 +1109,12 @@ class FinanceActivity : ComponentActivity() {
                 tap(this){change();limit=40;redraw()}
             }
         }
-        val dated=tab !in listOf("Accounts","Investments","Goals","Review") && merchant==null
+        val dated=selected==null && !allDates && tab !in listOf("Accounts","Investments","Goals","Review") && merchant==null
         if(dated)step("‹","Previous month"){month=month.minusMonths(1)}
-        label(dates,if(dated)period else if(merchant!=null || tab=="Review")"All months" else "Current balances",16,ink,true,true).apply{
+        label(dates,if(selected!=null){
+            if(selected.from==selected.to) selected.from.format(java.time.format.DateTimeFormatter.ofPattern("MMMM yyyy"))
+            else "${selected.from} – ${selected.to}"
+        } else if(dated)period else if(allDates || merchant!=null || tab=="Review")"All months" else "Current balances",16,ink,true,true).apply{
             gravity=Gravity.CENTER
             if(dated)tap(this){month=java.time.YearMonth.now();redraw()}
         }
@@ -1031,7 +1129,7 @@ class FinanceActivity : ComponentActivity() {
             "Goals"->goals(accounts,::redraw)
             "Investments"->investments(accounts,::redraw)
             "Recurring"->calendar(rows,::redraw)
-            "Reports"->reports(rows,::redraw)
+            "Reports"->reports(rows,::redraw,::inspect)
         }
         if(tab=="Home" || tab=="Review"){
             val pairs=ledger.matches(rows,currency)
@@ -1079,29 +1177,21 @@ class FinanceActivity : ComponentActivity() {
             val worth=box(card=true)
             line(worth,"Net worth",if(hasManual)"Combined · $currency" else "Linked · $currency",gray){tab="Accounts";redraw()}
             label(worth,net?.let(::money)?:"Unavailable",29,ink,true)
+            if(tab=="Home" && month!=java.time.YearMonth.now())label(worth,"Current balances · independent of month",13,gray)
             val series=balances.toSortedMap().mapNotNull{(m,v)->v[currency]?.toBigDecimalOrNull()?.let{m to it+ledger.adjustment(currency,java.time.YearMonth.parse(m))}}.takeLast(12)
             if(series.size>=2){
                 val change=series.last().second-series.first().second
                 label(worth,"${money(change)}   ·   ${series.first().first} – ${series.last().first}",13,if(change.signum()<0)coral else teal)
                 chart(worth,series.map{it.second})
             }else label(worth,"Monthly history starts with two saved balances.",13,gray)
-            if(tab=="Home"){
-                val shortcuts=box(card=true)
-                for(names in listOf(listOf("Goals","Investments"),listOf("Reports","Recurring"))){
-                    val row=box(shortcuts,true)
-                    names.forEach{name->
-                        val item=label(row,name,15,teal,true,true)
-                        item.gravity=Gravity.CENTER
-                        tap(item){visit(name)}
-                    }
-                }
-            }
             if(tab=="Accounts"){
                 line(box(card=true),"Investments","Portfolio",teal){visit("Investments")}
                 accounts.filter{it.balance.endsWith(" $currency")}.groupBy{it.type?:"Other"}.forEach{(type,list)->
                     val group=box(card=true)
                     label(group,type.replaceFirstChar{it.uppercase()},17,ink,true)
-                    for(a in list)line(group,a.title,a.balance){transactions(a.title)}
+                    for(a in list)line(group,a.title,a.balance){
+                        inspect(Selection(month,month,FlowKind.ACCOUNT,name=a.title,accountId=a.id))
+                    }
                 }
                 manualAssets(::redraw)
                 if(series.isNotEmpty()){
@@ -1145,26 +1235,37 @@ class FinanceActivity : ComponentActivity() {
             }
         }
         if(tab=="Home" || tab=="Cash flow"){
-            if(tab=="Home"){
-                val review=box(card=true)
-                line(review,"Transactions",if(summary.review>0)"${summary.review} to review" else "View all",teal){transactions(review=summary.review>0)}
-                subset.sortedByDescending{it.at}.take(3).forEach{r->line(review,r.name,r.amount.substringBefore(' ').toBigDecimalOrNull()?.let(::money)?:r.amount,gray){transactions(r.name)}}
-                if(subset.isEmpty())label(review,"No transactions for $period",14,gray)
-            }
             val flow=box(card=true)
-            line(flow,"Cash flow",period,gray){tab="Cash flow";redraw()}
+            if(tab=="Home")line(flow,"Cash flow",period,gray){tab="Cash flow";redraw()}
+            else label(flow,"Net cash flow · $currency",14,gray)
             val net=summary.income-summary.spent
-            label(flow,money(net),28,if(net.signum()<0)coral else teal,true)
-            val history=(5L downTo 0L).map{month.minusMonths(it)}.filter{m->rows.any{it.at.startsWith("$m-") && it.status=="Posted" && it.amount.endsWith(" $currency")}}
+            val netValue=label(flow,money(net)+"  ›",28,if(net.signum()<0)coral else teal,true)
+            tap(netValue){inspect(spendingScope.copy(kind=FlowKind.NET))}
+            val history=if(tab=="Home")emptyList() else (5L downTo 0L).map{month.minusMonths(it)}.filter{m->rows.any{it.at.startsWith("$m-") && it.status=="Posted" && it.amount.endsWith(" $currency")}}
                 .map{it to ledger.calculate(rows,it,currency)}
             if(tab=="Cash flow" && history.size>1){
                 chart(flow,history.map{it.second.income-it.second.spent},true)
                 val months=box(flow,true)
-                history.forEach{label(months,it.first.format(java.time.format.DateTimeFormatter.ofPattern("MMM")),12,gray,false,true).gravity=Gravity.CENTER}
+                history.forEach{(m,_)->
+                    val caption=label(months,m.format(java.time.format.DateTimeFormatter.ofPattern("MMM")),13,if(month==m)teal else gray,true,true)
+                    caption.gravity=Gravity.CENTER
+                    tap(caption){month=m;redraw()}
+                }
             }
-            line(flow,"Income",money(summary.income),teal)
-            line(flow,"Expenses",money(summary.spent),coral)
-            label(flow,"Posted only · Pending spend ${money(summary.pending)}",12,gray)
+            line(flow,"Income",money(summary.income),teal){inspect(spendingScope.copy(kind=FlowKind.INCOME))}
+            line(flow,"Expenses",money(summary.spent),coral){inspect(spendingScope)}
+            if(summary.income.signum()>0)line(flow,"Savings rate",net.movePointRight(2).divide(summary.income,1,java.math.RoundingMode.HALF_UP).toPlainString()+"%")
+            if(subset.any{it.status=="Pending" && ledger.choice(it)?.excluded!=true})
+                line(flow,"Pending · outside totals",money(-summary.pending),gray){inspect(spendingScope.copy(kind=FlowKind.PENDING))}
+            else label(flow,"Posted only",12,gray)
+            val comparison=ledger.compare(rows,month,currency,java.time.LocalDate.now())
+            if(comparison!=null){
+                val delta=comparison.current.spent-comparison.previous.spent
+                val direction=if(delta.signum()>0)"more" else "less"
+                val change=if(delta.signum()==0)"Same spending" else "${money(delta.abs())} $direction spent"
+                val prior=comparison.from.format(java.time.format.DateTimeFormatter.ofPattern("MMM"))
+                label(flow,"$change vs $prior 1–${comparison.through.dayOfMonth} · saved data",14,if(delta.signum()>0)coral else teal,true)
+            }else if(subset.none{it.status=="Posted"})label(flow,"No posted activity saved for this month.",14,gray)
             if(tab=="Home"){
                 val b=box(card=true)
                 val available=assigned+ledger.carry(rows,month,currency).values.sumOf{it}
@@ -1172,15 +1273,59 @@ class FinanceActivity : ComponentActivity() {
                 if(plan!=null)track(b,summary.spent,available)
             }else{
                 label(flow,"Unreviewed credits count as income. Categorize refunds to offset spending.",13,gray)
+                if(comparison!=null){
+                    val changes=comparison.changes()
+                    if(changes.isNotEmpty()){
+                        val drivers=box(card=true)
+                        label(drivers,"What changed",17,ink,true)
+                        label(drivers,"Spending vs ${comparison.from} – ${comparison.through}",13,gray)
+                        changes.take(3).forEach{(category,delta)->
+                            val higher=delta.signum()>0
+                            val amount=money(delta.abs())+if(higher)" more" else " less"
+                            val monthToShow=if(category in comparison.current.spending)month else month.minusMonths(1)
+                            line(drivers,category,amount,if(higher)coral else teal){
+                                inspect(categoryScope(category).copy(from=monthToShow,to=monthToShow,
+                                    through=if(monthToShow==month)comparison.currentEnd else comparison.through))
+                            }
+                        }
+                    }
+                }
+                val sources=ledger.incomeGroups(rows,currency,spendingScope,false)
+                if(sources.isNotEmpty()){
+                    val income=box(card=true)
+                    label(income,"Income by merchant",17,ink,true)
+                    sources.entries.sortedByDescending{it.value}.forEach{(name,amount)->
+                        line(income,name.ifBlank{"Unknown"},money(amount),teal){
+                            inspect(spendingScope.copy(kind=FlowKind.INCOME,group=GroupBy.MERCHANT,name=name))
+                        }
+                    }
+                }
                 val months=box(card=true)
                 label(months,"Monthly net",17,ink,true)
-                history.reversed().forEach{(m,t)->line(months,m.toString(),money(t.income-t.spent)){month=m;transactions()}}
+                history.reversed().forEach{(m,t)->line(months,m.toString(),money(t.income-t.spent)){inspect(Selection(m,m,FlowKind.NET))}}
+            }
+            if(tab=="Home"){
+                val review=box(card=true)
+                line(review,"Transactions",if(summary.review>0)"${summary.review} to review" else "View all",teal){transactions(review=summary.review>0)}
+                subset.sortedByDescending{it.at}.take(3).forEach{r->line(review,r.name,r.amount.substringBefore(' ').toBigDecimalOrNull()?.let(::money)?:r.amount,gray){editTransaction(r)}}
+                if(subset.isEmpty())label(review,"No transactions for $period",14,gray)
+            }
+            if(tab=="Home"){
+                val shortcuts=box(card=true)
+                for(names in listOf(listOf("Goals","Investments"),listOf("Reports","Recurring"))){
+                    val row=box(shortcuts,true)
+                    names.forEach{name->
+                        val item=label(row,name,15,teal,true,true)
+                        item.gravity=Gravity.CENTER
+                        tap(item){visit(name)}
+                    }
+                }
             }
             if(summary.spending.isNotEmpty()){
                 val spending=box(card=true)
                 label(spending,"Spending by category",17,ink,true)
                 summary.spending.entries.sortedByDescending{it.value}.forEach{(name,amount)->
-                    line(spending,name,money(amount)){transactions(name)}
+                    line(spending,name,money(amount)){inspect(categoryScope(name))}
                     track(spending,amount,summary.spent)
                 }
             }
@@ -1194,23 +1339,70 @@ class FinanceActivity : ComponentActivity() {
             }
         }
         if(tab=="Transactions"){
+            val breakdown=selected?.let{ledger.details(rows,currency,it)}
+            val contributions=breakdown?.associate{it.entry to it.amount}
+            if(selected!=null && breakdown!=null){
+                fun goBack(){tab=returnTab;resetDetail();filter="";reviewOnly=false;limit=40;redraw()}
+                detailBack=::goBack
+                val panel=box(card=true)
+                val returnLabel="‹ Back to "+if(returnTab=="Home")"Dashboard" else returnTab
+                tap(label(panel,returnLabel,15,teal,true).apply{gravity=Gravity.CENTER_VERTICAL},::goBack)
+                label(panel,selected.title,18,ink,true)
+                selected.through?.let{label(panel,"Through $it",14,gray)}
+                if(selected.query.isNotBlank())label(panel,"Filter · ${selected.query}",14,gray)
+                val amount=breakdown.sumOf{it.amount}
+                val total=if(selected.kind==FlowKind.SPENDING)-amount else amount
+                val count=breakdown.size
+                if(selected.kind!=FlowKind.ACCOUNT){
+                    label(panel,money(total),26,ink,true)
+                    val average=if(count>0)" · Avg "+money(total.divide(count.toBigDecimal(),8,java.math.RoundingMode.HALF_UP)) else ""
+                    label(panel,if(count==1)"1 transaction" else "$count transactions$average",14,gray)
+                }else label(panel,"$count transactions · includes pending and excluded",14,gray)
+            }
             val query=input("Search merchants, accounts or categories",filter)
+            query.textSize=15f
             val controls=box(row=true)
             fun search(){filter=query.text.toString().trim();limit=40;redraw()}
             query.imeOptions=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             query.setOnEditorActionListener{_,id,_->if(id==android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH){search();true}else false}
-            label(controls,if(reviewOnly)"Show all" else "Needs review",14,teal,true,true).also{it.gravity=Gravity.CENTER_VERTICAL;tap(it){reviewOnly=!reviewOnly;search()}}
+            label(controls,if(reviewOnly)"Show all" else "Needs review",14,teal,true,true).also{it.gravity=Gravity.CENTER_VERTICAL;tap(it){reviewOnly=!reviewOnly;transactionStatus="All";search()}}
             label(controls,"Search",14,teal,true).also{it.gravity=Gravity.CENTER;tap(it){search()}}
-            val visible=rows.filter{r->
+            if(selected==null){
+                options(listOf("Month","All dates"),if(allDates || merchant!=null)"All dates" else "Month"){
+                    allDates=it=="All dates";merchant=null;search()
+                }
+                options(listOf("All","Posted","Pending","Excluded"),transactionStatus){
+                    transactionStatus=it;reviewOnly=false;search()
+                }
+            }
+            if(filter.isNotEmpty() || reviewOnly || transactionStatus!="All" || merchant!=null || allDates)
+                line(pane,"Filters","Clear all",teal){
+                    filter="";merchant=null;reviewOnly=false;allDates=false;transactionStatus="All";limit=40;redraw()
+                }
+            val visible=(breakdown?.map{it.entry}?:rows).filter{r->
                 val d=ledger.choice(r)
-                (merchant!=null || r.at.startsWith("$month-")) && r.amount.endsWith(" $currency") &&
+                (selected!=null || allDates || merchant!=null || r.at.startsWith("$month-")) &&
+                (merchant==null || r.name==merchant) &&
+                (transactionStatus=="All" || (if(transactionStatus=="Excluded")d?.excluded==true else r.status==transactionStatus && d?.excluded!=true)) && r.amount.endsWith(" $currency") &&
                 (!reviewOnly || d==null && r.status=="Posted") &&
                 listOf(r.name,r.account,d?.category?:"Uncategorized",d?.split.orEmpty(),d?.note.orEmpty(),r.status).any{it.contains(filter,true)}
             }.sortedByDescending{it.at}
-            if(visible.isEmpty())label(box(card=true),"No matching transactions",16,gray)
+            if(selected==null && visible.isNotEmpty() && (allDates || filter.isNotEmpty() || transactionStatus!="All" || reviewOnly)){
+                val included=visible.filter{it.status=="Posted" && ledger.choice(it)?.excluded!=true}
+                val amount=included.sumOf{it.amount.substringBefore(' ').toBigDecimalOrNull()?:zero}
+                val caption=if(included.isEmpty())"Outside posted totals" else "Posted net "+money(amount)
+                label(pane,"${visible.size} matches · $caption",14,gray,true)
+            }
+            if(visible.isEmpty()){
+                val empty=box(card=true)
+                val reviewed=reviewOnly && filter.isEmpty() && selected==null && transactionStatus=="All"
+                label(empty,if(reviewed)"All caught up · No transactions need review" else "No matching transactions",16,gray)
+                if(reviewed)line(empty,"View all transactions","",teal){reviewOnly=false;redraw()}
+            }
+            else if(selected!=null && selected.kind!=FlowKind.ACCOUNT && visible.size!=breakdown?.size)label(pane,"Showing ${visible.size} matches · totals above include all rows",13,gray)
             visible.take(limit).groupBy{it.at}.forEach{(date,items)->
                 val daily=box(card=true)
-                val total=items.filter{it.status=="Posted" && ledger.choice(it)?.excluded!=true}.sumOf{it.amount.substringBefore(' ').toBigDecimalOrNull()?:zero}
+                val total=if(contributions!=null && selected.kind!=FlowKind.ACCOUNT)items.sumOf{contributions.getValue(it)} else items.filter{it.status=="Posted" && ledger.choice(it)?.excluded!=true}.sumOf{it.amount.substringBefore(' ').toBigDecimalOrNull()?:zero}
                 val dayLabel=runCatching{java.time.LocalDate.parse(date).format(java.time.format.DateTimeFormatter.ofPattern("MMM d, yyyy"))}.getOrDefault(date)
                 line(daily,dayLabel,if(visible.size>limit && date==visible[limit].at)"…" else money(total),gray)
                 items.forEach{r->
@@ -1224,38 +1416,13 @@ class FinanceActivity : ComponentActivity() {
                     name.layoutParams=LinearLayout.LayoutParams(0,-2,1f)
                     label(name,r.name,16,ink,true)
                     val tag=if(r.suggested!=null && r.id !in ledger.edits && r.name.lowercase() !in ledger.rules)"Auto · "+r.suggested else if(old?.excluded==true)"Excluded" else if(r.status=="Pending")"Pending" else old?.category?:"Review"
-                    label(name,"$tag · ${r.account}",12,gray)
-                    val amount=r.amount.substringBefore(' ').toBigDecimalOrNull()
+                    val displayedTag=if(selected?.group==GroupBy.CATEGORY)selected.name else tag
+                    label(name,"$displayedTag · ${r.account}",12,gray)
+                    val full=r.amount.substringBefore(' ').toBigDecimalOrNull()
+                    val amount=contributions?.get(r)?:full
+                    if(full!=null && amount!=null && amount.compareTo(full)!=0)label(name,"Split from "+money(full),12,gray)
                     label(row,amount?.let(::money)?:r.amount,15,if(amount!=null && amount>zero)teal else ink,true)
-                    tap(row) detail@{
-                            val id=r.id ?: return@detail text("Refresh once to enable edits.").let{}
-                            header(r.name);text(r.amount+" · "+r.at+" · "+r.status)
-                            val category=input("Category or Income",old?.category.orEmpty())
-                            val note=input("Note",old?.note.orEmpty())
-                            val split=input("Second category (optional)",old?.split.orEmpty())
-                            val part=input("Amount for second category",old?.portion?.toPlainString().orEmpty())
-                            val exclude=CheckBox(this).apply { setText("Transfer or excluded");isChecked=old?.excluded==true }
-                            pane.addView(exclude)
-                            action("Save decision") save@{
-                                val name=category.text.toString().trim()
-                                val second=split.text.toString().trim()
-                                val amount=part.text.toString().toBigDecimalOrNull()?:zero
-                                if((name.isBlank() && !exclude.isChecked) || (second.isNotBlank() &&
-                                    (amount<=zero || amount>=r.amount.substringBefore(" ").toBigDecimal().abs() || name=="Income"))){
-                                    text("Check category and split amount.");return@save
-                                }
-                                commit { it.edits[id]=Decision(name,note.text.toString(),exclude.isChecked,second,amount) }
-                            }
-                            if(r.name.isNotBlank()){
-                                val count=rows.count { it.name.equals(r.name,true) && it.id !in ledger.edits }
-                                action("Apply category to $count unedited matches and future matches",false){
-                                    val name=category.text.toString().trim()
-                                    if(name.isNotEmpty())commit { it.rules[r.name.lowercase()]=name }
-                                }
-                            }
-                            action("Back",false){redraw()}
-
-                    }
+                    tap(row){editTransaction(r)}
                 }
             }
             if(visible.size>limit)action("Show more",false){val y=scroll.scrollY;limit+=40;redraw();scroll.post{scroll.scrollTo(0,y)}}
@@ -1278,7 +1445,7 @@ class FinanceActivity : ComponentActivity() {
                 (plan.limits.keys+summary.spending.keys).forEach{name->
                     val cap=(plan.limits[name]?:zero)+(carry[name]?:zero)
                     val used=summary.spending[name]?:zero
-                    line(categories,name,"${money(cap-used)} left",if(used>cap)coral else teal){transactions(name)}
+                    line(categories,name,"${money(cap-used)} left",if(used>cap)coral else teal){inspect(categoryScope(name))}
                     track(categories,used,cap)
                     label(categories,"${money(used)} spent of ${money(cap)}",12,gray)
                 }
