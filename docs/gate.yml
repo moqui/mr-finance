@@ -68,6 +68,21 @@ jobs:
           javac --release 8 -nowarn -cp "$JSON_JAR:$ANDROID_JAR" -d "$out" "$out/IssueReport.java" tests/report/ReportContract.java
           java -cp "$JSON_JAR:$ANDROID_JAR:$out" org.moqui.mobile.ReportContract
 
+  journeys:
+    name: journeys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Journeys, contracts and older host tests; each planted break must turn its steps red
+        run: |
+          set -eu
+          export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          test -f "$ANDROID_JAR"
+          bash test/run-journeys.sh --existing --planted
+
   private:
     name: private
     runs-on: ubuntu-24.04
@@ -86,7 +101,7 @@ jobs:
   gate:
     name: gate
     if: ${{ always() }}
-    needs: [lock, report, private]
+    needs: [lock, report, journeys, private]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
