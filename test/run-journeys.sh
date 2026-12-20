@@ -66,7 +66,7 @@ kotlinc() { java -cp "$kotlin_cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no
 src="$work/src"
 mkdir -p "$src"
 cp -r "$root/android/phone/src/main/java" "$src/java"
-released=(Plaid.kt Connections.kt Ledger.kt Planning.kt Dashboard.kt Envelope.kt Vault.kt VaultCheck.kt FinanceActivity.kt)
+released=(AttemptEmitter.kt Plaid.kt Connections.kt Ledger.kt Planning.kt Dashboard.kt Envelope.kt Vault.kt VaultCheck.kt FinanceActivity.kt)
 classpath="$stdlib:$gson:$android_jar"
 
 support="$root/test/journeys/support"
