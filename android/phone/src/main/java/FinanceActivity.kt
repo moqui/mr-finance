@@ -59,12 +59,23 @@ class FinanceActivity : ComponentActivity() {
     private var updating = false
     private var resultToken = ""
     private var bank = ""
+    private var pendingSaveTask: String? = null
     private val link = registerForActivityResult(OpenPlaidLink()) { result ->
-        if (!linking) return@registerForActivityResult home("Session expired. Open your accounts again.")
+        if (!linking) {
+            AttemptEmitter.end(AttemptEmitter.TASK_LINK_BANK, AttemptEmitter.OUTCOME_FAILED, "session_expired")
+            return@registerForActivityResult home("Session expired. Open your accounts again.")
+        }
         linking = false
-        if (result !is LinkSuccess) return@registerForActivityResult home("Plaid closed. Open your accounts to try again.")
-        if (updating) authenticate()
-        else {
+        if (result !is LinkSuccess) {
+            AttemptEmitter.end(AttemptEmitter.TASK_LINK_BANK, AttemptEmitter.OUTCOME_FAILED, "plaid_closed")
+            return@registerForActivityResult home("Plaid closed. Open your accounts to try again.")
+        }
+        AttemptEmitter.waitEnd(AttemptEmitter.TASK_LINK_BANK)
+        AttemptEmitter.step(AttemptEmitter.TASK_LINK_BANK)
+        if (updating) {
+            AttemptEmitter.end(AttemptEmitter.TASK_LINK_BANK, AttemptEmitter.OUTCOME_OK)
+            authenticate()
+        } else {
             resultToken = result.publicToken
             bank = result.metadata.institution?.id.orEmpty()
             authenticate(Task.FINISH)
@@ -451,6 +462,7 @@ class FinanceActivity : ComponentActivity() {
         val work = task
         val edit=proposed
         proposed=null
+        val saveTask = if (work == Task.SAVE) pendingSaveTask.also { pendingSaveTask = null } else null
         val view = book
         val source=selectedBank?:view
         val alias=pendingBankName
@@ -512,6 +524,11 @@ class FinanceActivity : ComponentActivity() {
                         edit.save(session.state,view)
                         session.persist()
                         org.moqui.mobile.IssueReport.trace("D01")
+                        saveTask?.let {
+                            AttemptEmitter.waitEnd(it)
+                            AttemptEmitter.step(it)
+                            AttemptEmitter.end(it, AttemptEmitter.OUTCOME_OK)
+                        }
                         show {
                             balances=copy.balances.orEmpty();undoLedger=savedLedger;ledger=edit
                             dashboard(copy.accounts,copy.rows,emptyList(),copy.label()+" · Saved locally")
@@ -538,24 +555,35 @@ class FinanceActivity : ComponentActivity() {
                         return@Thread
                     }
                     Task.LINK -> {
+                        AttemptEmitter.start(AttemptEmitter.TASK_LINK_BANK)
+                        AttemptEmitter.pointer(AttemptEmitter.TASK_LINK_BANK)
+                        AttemptEmitter.waitStart(AttemptEmitter.TASK_LINK_BANK)
                         val linkToken = api.link(source,anyBank=true)
+                        AttemptEmitter.waitEnd(AttemptEmitter.TASK_LINK_BANK)
+                        AttemptEmitter.step(AttemptEmitter.TASK_LINK_BANK)
                         if (!connected && source==view) session.persist()
                         show {
                             updating = connected
                             val config = LinkTokenConfiguration.Builder().token(linkToken).build()
                             val sdk = LinkSdk.createPlaidLinkSession(applicationContext,config)
                             linking = true
+                            AttemptEmitter.waitStart(AttemptEmitter.TASK_LINK_BANK)
                             link.launch(sdk)
                         }
                         return@Thread
                     }
                     Task.FINISH -> {
+                        AttemptEmitter.ensureStarted(AttemptEmitter.TASK_LINK_BANK)
+                        AttemptEmitter.waitStart(AttemptEmitter.TASK_LINK_BANK)
                         if(source!=view){
                             check(source.startsWith("$view/") && api.connected(view) && alias.isNotBlank())
                             session.state.addProperty("name:$source",alias)
                             session.state.addProperty("select:$source",true)
                         }
                         api.exchange(source,publicToken,institution) { session.persist() }
+                        AttemptEmitter.waitEnd(AttemptEmitter.TASK_LINK_BANK)
+                        AttemptEmitter.step(AttemptEmitter.TASK_LINK_BANK)
+                        AttemptEmitter.end(AttemptEmitter.TASK_LINK_BANK, AttemptEmitter.OUTCOME_OK)
                         sources=Connections(session.state,view).all
                     }
                     Task.CACHED,Task.VIEW -> if (!connected) {
@@ -581,16 +609,30 @@ class FinanceActivity : ComponentActivity() {
                         show { present(copy,copy.label()+" · Refreshing…",savedLedger) }
                     }
                 }
+                AttemptEmitter.start(AttemptEmitter.TASK_REFRESH_ACCOUNTS)
+                AttemptEmitter.waitStart(AttemptEmitter.TASK_REFRESH_ACCOUNTS)
                 val fresh=Connections(session.state,view).refresh(api,System.currentTimeMillis(),saved)
                 if(generation!=id)return@Thread
                 org.moqui.mobile.IssueReport.trace("W00")
                 fresh.save(session.state,view)
                 session.persist()
                 org.moqui.mobile.IssueReport.trace("W01")
+                AttemptEmitter.waitEnd(AttemptEmitter.TASK_REFRESH_ACCOUNTS)
+                AttemptEmitter.step(AttemptEmitter.TASK_REFRESH_ACCOUNTS)
+                AttemptEmitter.end(AttemptEmitter.TASK_REFRESH_ACCOUNTS, AttemptEmitter.OUTCOME_OK)
                 val updated=Ledger.read(session.state,view)
                 show { undoLedger=null;present(fresh,activeLedger=updated) }
             } catch (e: Exception) {
-                if(work==Task.SAVE) org.moqui.mobile.IssueReport.trace("D02")
+                if(work==Task.SAVE) {
+                    org.moqui.mobile.IssueReport.trace("D02")
+                    saveTask?.let { AttemptEmitter.end(it, AttemptEmitter.OUTCOME_FAILED, "save_failed") }
+                } else if (work == Task.LINK || work == Task.FINISH) {
+                    AttemptEmitter.end(AttemptEmitter.TASK_LINK_BANK, AttemptEmitter.OUTCOME_FAILED, AttemptEmitter.plaidReason(e))
+                }
+                if (AttemptEmitter.isActive(AttemptEmitter.TASK_REFRESH_ACCOUNTS)) {
+                    val fallback = if (saved != null) "refresh_unavailable" else "plaid_request_failed"
+                    AttemptEmitter.end(AttemptEmitter.TASK_REFRESH_ACCOUNTS, AttemptEmitter.OUTCOME_FAILED, AttemptEmitter.plaidReason(e, fallback))
+                }
                 val message = if(work==Task.SAVE)"Could not confirm your local change. Unlock and verify it." else explain(e)
                 val previous = saved
                 show {
@@ -616,10 +658,15 @@ class FinanceActivity : ComponentActivity() {
     private var undoLedger:Ledger?=null
     private var proposed:Ledger?=null
     private fun commit(change:(Ledger)->Unit) {
-        if(busy.get()) { text("Refresh is still running. Try again shortly."); return }
+        if(busy.get()) {
+            pendingSaveTask?.let { AttemptEmitter.end(it, AttemptEmitter.OUTCOME_FAILED, "busy") }
+            pendingSaveTask = null
+            text("Refresh is still running. Try again shortly."); return
+        }
         val next=ledger.draft()
         change(next)
         proposed=next
+        pendingSaveTask?.let { AttemptEmitter.waitStart(it) }
         org.moqui.mobile.IssueReport.trace("I00")
         authenticate(Task.SAVE)
     }
@@ -1196,7 +1243,14 @@ class FinanceActivity : ComponentActivity() {
         if(tab=="Transactions"){
             val query=input("Search merchants, accounts or categories",filter)
             val controls=box(row=true)
-            fun search(){filter=query.text.toString().trim();limit=40;redraw()}
+            fun search(){
+                filter=query.text.toString().trim()
+                if (filter.isNotEmpty() || reviewOnly) {
+                    AttemptEmitter.start(AttemptEmitter.TASK_FIND_TRANSACTION)
+                    AttemptEmitter.input(AttemptEmitter.TASK_FIND_TRANSACTION)
+                }
+                limit=40;redraw()
+            }
             query.imeOptions=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             query.setOnEditorActionListener{_,id,_->if(id==android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH){search();true}else false}
             label(controls,if(reviewOnly)"Show all" else "Needs review",14,teal,true,true).also{it.gravity=Gravity.CENTER_VERTICAL;tap(it){reviewOnly=!reviewOnly;search()}}
@@ -1207,6 +1261,9 @@ class FinanceActivity : ComponentActivity() {
                 (!reviewOnly || d==null && r.status=="Posted") &&
                 listOf(r.name,r.account,d?.category?:"Uncategorized",d?.split.orEmpty(),d?.note.orEmpty(),r.status).any{it.contains(filter,true)}
             }.sortedByDescending{it.at}
+            if (filter.isNotEmpty() || reviewOnly) {
+                AttemptEmitter.search("transactions", visible.size, false)
+            }
             if(visible.isEmpty())label(box(card=true),"No matching transactions",16,gray)
             visible.take(limit).groupBy{it.at}.forEach{(date,items)->
                 val daily=box(card=true)
@@ -1228,7 +1285,14 @@ class FinanceActivity : ComponentActivity() {
                     val amount=r.amount.substringBefore(' ').toBigDecimalOrNull()
                     label(row,amount?.let(::money)?:r.amount,15,if(amount!=null && amount>zero)teal else ink,true)
                     tap(row) detail@{
+                            if (AttemptEmitter.isActive(AttemptEmitter.TASK_FIND_TRANSACTION)) {
+                                AttemptEmitter.pointer(AttemptEmitter.TASK_FIND_TRANSACTION)
+                                AttemptEmitter.step(AttemptEmitter.TASK_FIND_TRANSACTION)
+                                AttemptEmitter.end(AttemptEmitter.TASK_FIND_TRANSACTION, AttemptEmitter.OUTCOME_OK)
+                            }
                             val id=r.id ?: return@detail text("Refresh once to enable edits.").let{}
+                            AttemptEmitter.start(AttemptEmitter.TASK_CATEGORIZE)
+                            AttemptEmitter.pointer(AttemptEmitter.TASK_CATEGORIZE)
                             header(r.name);text(r.amount+" · "+r.at+" · "+r.status)
                             val category=input("Category or Income",old?.category.orEmpty())
                             val note=input("Note",old?.note.orEmpty())
@@ -1242,18 +1306,28 @@ class FinanceActivity : ComponentActivity() {
                                 val amount=part.text.toString().toBigDecimalOrNull()?:zero
                                 if((name.isBlank() && !exclude.isChecked) || (second.isNotBlank() &&
                                     (amount<=zero || amount>=r.amount.substringBefore(" ").toBigDecimal().abs() || name=="Income"))){
+                                    AttemptEmitter.backtrack(AttemptEmitter.TASK_CATEGORIZE)
                                     text("Check category and split amount.");return@save
                                 }
+                                AttemptEmitter.pointer(AttemptEmitter.TASK_CATEGORIZE)
+                                pendingSaveTask = AttemptEmitter.TASK_CATEGORIZE
                                 commit { it.edits[id]=Decision(name,note.text.toString(),exclude.isChecked,second,amount) }
                             }
                             if(r.name.isNotBlank()){
                                 val count=rows.count { it.name.equals(r.name,true) && it.id !in ledger.edits }
                                 action("Apply category to $count unedited matches and future matches",false){
                                     val name=category.text.toString().trim()
-                                    if(name.isNotEmpty())commit { it.rules[r.name.lowercase()]=name }
+                                    if(name.isNotEmpty()) {
+                                        AttemptEmitter.pointer(AttemptEmitter.TASK_CATEGORIZE)
+                                        pendingSaveTask = AttemptEmitter.TASK_CATEGORIZE
+                                        commit { it.rules[r.name.lowercase()]=name }
+                                    }
                                 }
                             }
-                            action("Back",false){redraw()}
+                            action("Back",false){
+                                AttemptEmitter.end(AttemptEmitter.TASK_CATEGORIZE, AttemptEmitter.OUTCOME_ABANDONED)
+                                redraw()
+                            }
 
                     }
                 }
@@ -1288,6 +1362,10 @@ class FinanceActivity : ComponentActivity() {
             }
             line(box(card=true),"Goals","Suggested "+money(target),teal){visit("Goals")}
             fun editBudget(source:Plan?){
+                if (!AttemptEmitter.isActive(AttemptEmitter.TASK_SET_BUDGET)) {
+                    AttemptEmitter.start(AttemptEmitter.TASK_SET_BUDGET)
+                }
+                AttemptEmitter.pointer(AttemptEmitter.TASK_SET_BUDGET)
                 header("Budget · $period")
                 fun numeric(v:EditText):EditText{
                     v.inputType=InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
@@ -1337,8 +1415,13 @@ class FinanceActivity : ComponentActivity() {
                         }
                         Plan(income.text.toString().toBigDecimal(),limits,goals.text.toString().toBigDecimal(),rollover.isChecked).also{require(it.income>=zero && it.goals>=zero)}
                     }.getOrNull()
-                    if(next==null)Toast.makeText(this,"Check amounts and duplicate categories.",Toast.LENGTH_LONG).show()
+                    if(next==null){
+                        AttemptEmitter.backtrack(AttemptEmitter.TASK_SET_BUDGET)
+                        Toast.makeText(this,"Check amounts and duplicate categories.",Toast.LENGTH_LONG).show()
+                    }
                     else{
+                        AttemptEmitter.step(AttemptEmitter.TASK_SET_BUDGET)
+                        AttemptEmitter.pointer(AttemptEmitter.TASK_SET_BUDGET)
                         header("Review · $period")
                         val preview=box(card=true)
                         line(preview,"Income",money(next.income))
@@ -1347,17 +1430,33 @@ class FinanceActivity : ComponentActivity() {
                         next.limits.forEach{(name,value)->line(preview,name,money(value))}
                         val left=next.income-next.goals-next.limits.values.fold(zero,BigDecimal::add)
                         line(preview,"Left to budget",money(left),if(left<zero)coral else teal)
-                        action("Save budget"){commit{it.plans[key]=next}}
-                        action("Edit",false){editBudget(next)}
-                        action("Cancel",false){redraw()}
+                        action("Save budget"){
+                            AttemptEmitter.pointer(AttemptEmitter.TASK_SET_BUDGET)
+                            pendingSaveTask = AttemptEmitter.TASK_SET_BUDGET
+                            commit{it.plans[key]=next}
+                        }
+                        action("Edit",false){
+                            AttemptEmitter.backtrack(AttemptEmitter.TASK_SET_BUDGET)
+                            editBudget(next)
+                        }
+                        action("Cancel",false){
+                            AttemptEmitter.end(AttemptEmitter.TASK_SET_BUDGET, AttemptEmitter.OUTCOME_CANCELLED)
+                            redraw()
+                        }
                     }
                 }
-                action("Cancel",false){redraw()}
+                action("Cancel",false){
+                    AttemptEmitter.end(AttemptEmitter.TASK_SET_BUDGET, AttemptEmitter.OUTCOME_CANCELLED)
+                    redraw()
+                }
             }
             action(if(plan==null)"Create budget" else "Edit budget"){editBudget(plan)}
             ledger.plans["${month.minusMonths(1)} $currency"]?.let{prior->action("Copy prior month",false){editBudget(prior)}}
         }
-        undoLedger?.let{old->action("Undo last change",false){proposed=old;authenticate(Task.SAVE)}}
+        undoLedger?.let{old->action("Undo last change",false){
+            AttemptEmitter.undo(AttemptEmitter.UNDO_CHANGE)
+            proposed=old;authenticate(Task.SAVE)
+        }}
         if(!status.endsWith("Refreshing…"))action("Refresh",false){authenticate()}
         action("Lock",false){home()}
     }
